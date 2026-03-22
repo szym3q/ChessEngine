@@ -1,0 +1,54 @@
+# Chess Engin
+
+A high-performance, UCI-compliant chess engine written entirely in C++ from scratch. 
+
+Currently estimated at **~2000 Elo**, this engine is capable of going toe-to-toe with National Master-level opponents. It uses a highly optimized bitboard architecture, advanced search heuristics, and a dynamic evaluation function to calculate millions of positions per second.
+
+## Features
+
+### Board Representation & Move Generation
+* **Bitboards:** The board is represented using 64-bit integers for blazing-fast bitwise operations.
+* **Magic Bitboards:** Pre-calculated hash tables for instant sliding piece (Rook/Bishop/Queen) attack lookups.
+* **Zobrist Hashing:** Fast, incremental hashing to uniquely identify any board position.
+* **Pseudo-Legal Move Generation:** Highly optimized move generation mapped to the UCI protocol.
+
+### Search Algorithm
+* **Alpha-Beta Pruning:** The core search algorithm, heavily optimized to shrink the search tree.
+* **Iterative Deepening:** Searches progressively deeper, ensuring the engine always has a best move ready when time runs out.
+* **Transposition Table (TT):** A massive memory hash table that stores previously evaluated positions, preventing duplicate calculations.
+* **Quiescence Search (QS):** Resolves explosive tactical positions (captures and promotions) at the end of the main search to prevent the Horizon Effect.
+* **Late Move Reductions (LMR):** Aggressively reduces the search depth for moves deemed unlikely to be good, saving time for critical lines.
+* **Check Extensions:** Dynamically extends the search depth when the King is in check to find forced mates and complex evasions.
+* **Strict Draw Detection:** Accurately tracks the true game history to detect and force (or avoid) 3-fold repetitions.
+
+### Move Ordering Heuristics
+* **Hash Moves:** Instantly searches the best move found in previous iterations from the TT.
+* **MVV-LVA (Most Valuable Victim - Least Valuable Attacker):** Orders captures efficiently (e.g., Pawn takes Queen is searched first).
+* **Killer Move Heuristic:** Remembers quiet moves that caused beta-cutoffs and searches them early.
+* **History Heuristic:** Dynamically tracks the historical success of quiet moves across the entire search tree.
+
+### Static Evaluation
+* **Tapered Evaluation:** A seamless, linear interpolation between the Middlegame and Endgame phases. Pawns are pushed to promote, and the King becomes an active fighting piece as the board empties.
+* **Piece-Square Tables (PSTs):** Encourages active piece placement and center control.
+* **Pawn Structure Evaluation:** Penalizes doubled and isolated pawns.
+* **King Safety:** Creates a dynamic "King Ring" to heavily penalize the engine if enemy pieces swarm its King in the middlegame.
+* **Mobility Scoring:** Calculates safe squares for Knights and sliding pieces, ensuring minor pieces fight for active outposts.
+
+## Building the Engine
+
+This project uses CMake for building. 
+
+**Prerequisites:**
+* C++17 compiler (GCC, Clang, or MSVC)
+* CMake (3.10 or higher)
+
+**Build Instructions (Linux/macOS):**
+```bash
+mkdir build
+cd build
+cmake ..
+make -j
+
+
+./ChessGUI - play against this engine in aa gui form
+./ChessEngine - engine with UCI communication
