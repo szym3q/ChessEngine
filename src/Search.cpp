@@ -3,6 +3,7 @@
 #include "MoveGen.h"
 #include "Game.h"
 #include "utils.h"
+#include "uci.h"
 #include <algorithm>
 #include <random>
 #include <chrono>
@@ -12,6 +13,7 @@ const int INFINITY_SCORE = 1000000;
 const int MATE_SCORE = 99999;
 
 std::atomic<bool> stopSearch(false);
+int softTimeLimitMs = 0;
 Move killerMoves[64][2];
 uint64_t searchNodes = 0;
 int history[64][64] = {0};
@@ -303,6 +305,21 @@ int checkGameOver(const GameState& state) {
     return 0; 
 }
 
+// Follows the best moves stored in the TT, starting with a given first move
+std::vector<Move> getLine(GameState state, const Move& first, int maxLength) {
+    std::vector<Move> line = {first};
+    makeMove(state, first);
+    while (static_cast<int>(line.size()) < maxLength) {
+        uint64_t h = generateHash(state);
+        const TTEntry& tte = tt[h % TT_SIZE];
+        // Only exact entries hold a real best move, the others are just cutoffs
+        if (tte.key != h || tte.flag != HASH_EXACT || tte.bestMove.from == static_cast<Square>(-1)) break;
+        line.push_back(tte.bestMove);
+        makeMove(state, tte.bestMove);
+    }
+    return line;
+}
+
 std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth) {
     std::vector<AnalyzedMove> finalAnalyzed;
     auto startTime = std::chrono::high_resolution_clock::now(); 
@@ -357,19 +374,15 @@ std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth) {
         });
 
         if (!currentDepthAnalyzed.empty()) {
+            bool bestMoveChanged = !finalAnalyzed.empty() &&
+                moveToStr(finalAnalyzed[0].move) != moveToStr(currentDepthAnalyzed[0].move);
             finalAnalyzed = currentDepthAnalyzed;
             lastScore = finalAnalyzed[0].score; 
             
             std::string pvLine = "";
-            GameState tempState = state;
-            for (int i = 0; i < d; i++) {
-                uint64_t h = generateHash(tempState);
-                TTEntry& tte = tt[h % TT_SIZE];
-                if (tte.key == h && tte.bestMove.from != static_cast<Square>(-1)) {
-                    pvLine += moveToStr(tte.bestMove) + " ";
-                    makeMove(tempState, tte.bestMove);
-                } else break;
-            }
+            for (size_t i = 0; i < finalAnalyzed.size() && i < 3; i++)
+                finalAnalyzed[i].line = getLine(state, finalAnalyzed[i].move, d);
+            for (const auto& m : finalAnalyzed[0].line) pvLine += moveToStr(m) + " ";
 
             int hashUsed = 0;
             for (int i = 0; i < 1000; i++) { if (tt[i].key != 0) hashUsed++; }
@@ -382,6 +395,13 @@ std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth) {
             std::cout << "info depth " << d << " score cp " << lastScore << " time " << timeMs 
                       << " nodes " << searchNodes << " nps " << nps << " hashfull " << hashUsed
                       << " pv " << pvLine << std::endl;
+
+            if (softTimeLimitMs > 0) {
+                // Nothing left to think about: a forced move or a mate already found
+                if (finalAnalyzed.size() == 1 || lastScore >= MATE_SCORE) break;
+                // A new favourite move means the position is tricky, so allow extra time
+                if (timeMs >= (bestMoveChanged ? softTimeLimitMs * 2 : softTimeLimitMs)) break;
+            }
         }
     }
     

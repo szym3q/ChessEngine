@@ -7,6 +7,9 @@
 
 // A flag we can flip from the GUI to instantly stop the engine's background thread
 extern std::atomic<bool> stopSearch;
+// When playing on a clock: don't start another depth after this many ms (0 = no limit)
+extern int softTimeLimitMs;
+extern uint64_t searchNodes; // positions visited by the last search
 extern Move killerMoves[64][2];
 // History Heuristic table [fromSquare][toSquare]
 extern int history[64][64];
@@ -19,6 +22,7 @@ struct AnalyzedMove {
     Move move;
     int score;
     std::string notation;
+    std::vector<Move> line = {}; // expected continuation, starting with this move (top moves only)
 };
 
 void initZobrist(); // Generates the random keys for hashing

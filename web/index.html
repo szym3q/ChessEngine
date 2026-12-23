@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChessEngine</title>
+<link rel="icon" href="/assets/wN.png">
+<style>
+  :root { --bg:#17231d; --panel:#213229; --text:#f1efe6; --dim:#a9b8ae; --accent:#e9b44c;
+          --light:#eee6d0; --dark:#6f9177; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:16px/1.45 system-ui,sans-serif; }
+  main { max-width:960px; margin:auto; padding:12px; display:grid; gap:14px; }
+  header { display:flex; justify-content:space-between; align-items:center; }
+  h1 { font-size:1.2rem; margin:0; }
+  button, select { font:inherit; color:var(--text); background:var(--panel); border:1px solid #3d5548;
+          border-radius:8px; padding:9px 12px; min-height:44px; cursor:pointer; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#231a05; font-weight:600; }
+  :focus-visible { outline:3px solid var(--accent); outline-offset:2px; }
+  #status { font-size:1.1rem; font-weight:600; min-height:1.6em; margin:0 0 8px; }
+  #board { display:grid; grid-template-columns:repeat(8,1fr); width:100%; aspect-ratio:1;
+           max-width:calc(100dvh - 130px); margin:auto; border-radius:6px; overflow:hidden; touch-action:manipulation; }
+  .sq { position:relative; padding:0; border:0; border-radius:0; min-height:0; min-width:0; background:var(--light);
+        display:grid; place-items:center; aspect-ratio:1; overflow:hidden; }
+  .sq.dark { background:var(--dark); }
+  .sq.last { box-shadow:inset 0 0 0 100px rgba(233,180,76,.45); }
+  .sq.sel { box-shadow:inset 0 0 0 100px rgba(233,180,76,.8); }
+  .sq.check { box-shadow:inset 0 0 0 100px rgba(214,64,48,.65); }
+  .sq:focus-visible { outline-offset:-3px; outline-color:#17231d; }
+  .sq img { width:92%; height:92%; pointer-events:none; }
+  .sq.target::after { content:""; position:absolute; width:30%; height:30%; border-radius:50%; background:rgba(20,35,27,.5); }
+  .sq.target.full::after { width:92%; height:92%; background:none; border:4px solid rgba(20,35,27,.55); }
+  .clock { display:flex; justify-content:space-between; align-items:center; background:var(--panel); border-radius:8px;
+           padding:4px 12px; margin:8px 0; color:var(--dim); }
+  .clock[hidden] { display:none; }
+  .clock b { font-size:1.4rem; font-variant-numeric:tabular-nums; }
+  .clock.running { background:var(--accent); color:#231a05; }
+  .clock.low b { color:#ff9a8a; }
+  .clock.running.low { background:#b8402f; color:#fff; } .clock.running.low b { color:#fff; }
+  .timed #board { max-width:calc(100dvh - 235px); }
+  #timeBox { margin-bottom:12px; }
+  #timeBox .toggle { margin:0; }
+  #timeFields { display:grid; align-items:end; grid-template-columns:1fr 1fr; gap:8px; }
+  #timeFields[hidden] { display:none; }
+  input[type=number] { font:inherit; color:var(--text); background:var(--bg); border:1px solid #3d5548; border-radius:8px;
+           padding:9px 12px; min-height:44px; width:100%; margin-top:4px; }
+  .panel { background:var(--panel); border-radius:10px; padding:14px; }
+  .panel + .panel { margin-top:14px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; }
+  .row > * { flex:1 1 auto; }
+  label { display:block; color:var(--dim); font-size:.9rem; margin-bottom:10px; }
+  label select { display:block; width:100%; margin-top:4px; background:var(--bg); }
+  h2 { font-size:1rem; margin:0 0 8px; }
+  #thoughts { margin:0; color:var(--dim); min-height:4.4em; }
+  #thoughts strong { color:var(--text); font-variant-numeric:tabular-nums; }
+  #bar { height:14px; border-radius:7px; background:#0c1410; overflow:hidden; margin:10px 0 4px; }
+  #fill { height:100%; width:50%; background:var(--light); transition:width .4s; }
+  .gauge { display:flex; align-items:center; gap:10px; margin:10px 0 4px; }
+  .gauge #bar { flex:1; margin:0; }
+  #score { min-width:3.6em; text-align:right; font-weight:600; font-variant-numeric:tabular-nums; }
+  .toggle { display:flex; align-items:center; gap:8px; min-height:44px; margin:6px 0 0; color:var(--text); cursor:pointer; }
+  .toggle input { width:20px; height:20px; accent-color:var(--accent); }
+  #lines { list-style:none; margin:0; padding:0; font-size:.95rem; }
+  #lines li { display:flex; gap:10px; padding:7px 0; border-top:1px solid #3d5548; }
+  #lines b { flex:none; min-width:3.6em; font-variant-numeric:tabular-nums; }
+  #lines li.played b { color:var(--accent); }
+  #note { margin:4px 0 0; color:var(--dim); font-size:.9rem; }
+  .ends { display:flex; justify-content:space-between; font-size:.85rem; color:var(--dim); }
+  dialog { border:0; border-radius:12px; background:var(--panel); color:var(--text); }
+  dialog::backdrop { background:rgba(0,0,0,.6); }
+  dialog button { width:72px; height:72px; background:var(--light); padding:4px; }
+  dialog img { width:100%; }
+  @media (min-width:760px) { main { grid-template-columns:minmax(0,1fr) 300px; } header { grid-column:1/-1; } }
+  @media (prefers-reduced-motion:reduce) { #fill { transition:none; } }
+</style>
+</head>
+<body>
+<main>
+  <header><h1 data-t="title"></h1><button id="lang"></button></header>
+  <section>
+    <p id="status" role="status"></p>
+    <div class="clock" id="botClock" hidden><span data-t="computer"></span><b></b></div>
+    <div id="board"></div>
+    <div class="clock" id="myClock" hidden><span data-t="you"></span><b></b></div>
+  </section>
+  <section>
+    <div class="panel">
+      <label><span data-t="level"></span>
+        <select id="level">
+          <option value="beginner" data-t="beginner"></option><option value="easy" data-t="easy"></option><option value="medium" data-t="medium"></option>
+          <option value="hard" data-t="hard"></option><option value="max" data-t="max"></option>
+        </select></label>
+      <label><span data-t="colour"></span>
+        <select id="colour"><option value="w" data-t="white"></option><option value="b" data-t="black"></option></select></label>
+      <div id="timeBox">
+        <label class="toggle"><input type="checkbox" id="useClock"><span data-t="useClock"></span></label>
+        <div id="timeFields">
+          <label><span data-t="minutes"></span><input type="number" id="minutes" min="0.5" max="180" step="any" inputmode="decimal"></label>
+          <label><span data-t="increment"></span><input type="number" id="increment" min="0" max="60" step="1" inputmode="numeric"></label>
+        </div>
+      </div>
+      <div class="row"><button id="new" class="primary" data-t="newGame"></button><button id="undo" data-t="undo"></button></div>
+    </div>
+    <div class="panel">
+      <h2 data-t="brain"></h2>
+      <p id="thoughts"></p>
+      <div class="gauge"><div id="bar"><div id="fill"></div></div><span id="score"></span></div>
+      <div class="ends"><span data-t="you"></span><span data-t="computer"></span></div>
+      <label class="toggle"><input type="checkbox" id="showLines"><span data-t="showLines"></span></label>
+      <div id="linesBox"><ol id="lines"></ol><p id="note"></p></div>
+    </div>
+  </section>
+</main>
+<dialog id="promo"><div class="row"></div></dialog>
+<script>
+const TEXT = {
+  pl: { title:"Zagraj z moim silnikiem", level:"Poziom", useClock:"Graj z zegarem (od nowej gry)", minutes:"Minuty na gracza", increment:"Sekundy za ruch",
+    timeWin:"Komputerowi skończył się czas. Wygrywasz!", timeLose:"Skończył Ci się czas. Wygrywa komputer.",
+    timeDraw:"Remis: czas minął, ale przeciwnik nie ma czym dać mata", showLines:"Pokaż najlepsze warianty", mate:"mat", scoreHelp:"Ocena w pionkach. Plus: Ty masz przewagę.",
+    weaker:"Na tym poziomie celowo zagrał słabszy ruch.", noLines:"Pojawią się po ruchu komputera.", beginner:"Bardzo łatwy", easy:"Łatwy", medium:"Średni", hard:"Trudny", max:"Pełna moc",
+    colour:"Grasz jako (od nowej gry)", white:"Białe", black:"Czarne", newGame:"Nowa gra", undo:"Cofnij ruch", brain:"Co myśli komputer",
+    you:"Ty", computer:"Komputer", yourTurn:"Twój ruch", check:"Szach! Twój ruch", thinking:"Komputer myśli…",
+    win:"Mat! Wygrywasz!", lose:"Mat. Wygrywa komputer.", stalemate:"Remis: pat", repetition:"Remis: trzy razy ta sama pozycja",
+    fifty:"Remis: 50 ruchów bez bicia i ruchu pionem", material:"Remis: za mało figur na mata", idle:"Zrób ruch, a zobaczysz, ile pozycji sprawdził.",
+    error:"Brak połączenia z komputerem. Dotknij tutaj, aby spróbować ponownie.",
+    stats:(n,d,s)=>`Sprawdził <strong>${n}</strong> pozycji w <strong>${s} s</strong>, patrząc w przód na głębokość <strong>${d}</strong> (ruchy obu stron).`,
+    stats1:(n,s)=>`Sprawdził <strong>${n}</strong> pozycji w <strong>${s} s</strong>. Na tym poziomie prawie nie patrzy do przodu.`, other:"English" },
+  en: { title:"Play against my engine", level:"Level", useClock:"Play with a clock (from the next game)", minutes:"Minutes per player", increment:"Seconds added per move",
+    timeWin:"The computer ran out of time. You win!", timeLose:"You ran out of time. The computer wins.",
+    timeDraw:"Draw: time ran out, but the other side can't checkmate", showLines:"Show the best lines", mate:"mate", scoreHelp:"Score in pawns. Plus means you are ahead.",
+    weaker:"At this level it played a weaker move on purpose.", noLines:"They appear after the computer moves.", beginner:"Very easy", easy:"Easy", medium:"Medium", hard:"Hard", max:"Full power",
+    colour:"You play as (from the next game)", white:"White", black:"Black", newGame:"New game", undo:"Take back", brain:"What the computer is thinking",
+    you:"You", computer:"Computer", yourTurn:"Your move", check:"Check! Your move", thinking:"The computer is thinking…",
+    win:"Checkmate! You win!", lose:"Checkmate. The computer wins.", stalemate:"Draw: stalemate", repetition:"Draw: same position three times",
+    fifty:"Draw: 50 moves without a capture or pawn move", material:"Draw: not enough pieces to checkmate", idle:"Make a move to see how many positions it checks.",
+    error:"Can't reach the computer. Tap here to try again.",
+    stats:(n,d,s)=>`It checked <strong>${n}</strong> positions in <strong>${s} s</strong>, looking about <strong>${d}</strong> moves ahead (counting both sides).`,
+    stats1:(n,s)=>`It checked <strong>${n}</strong> positions in <strong>${s} s</strong>. At this level it barely looks ahead.`, other:"Polski" }
+};
+const $ = id => document.getElementById(id);
+const store = {
+  get(k){ try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set(k,v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+};
+const saved = store.get("game") || {};
+let lang = store.get("lang") || (navigator.language.startsWith("pl") ? "pl" : "en");
+let me = saved.me || "w", moves = saved.moves || [], thinking = saved.thinking || null;
+let state = null, selected = null, busy = false, failed = false;
+let game = 0;   // increases on new game / undo, so late replies are ignored
+$("level").value = saved.level || "easy";
+$("colour").value = me;
+const time = store.get("time") || { on: true, minutes: 10, increment: 5 };
+$("useClock").checked = time.on; $("minutes").value = time.minutes; $("increment").value = time.increment;
+// Chess clock in ms, or null. "since" is when the player's clock started running, "botSince" the computer's.
+let clock = saved.clock || null;
+if (clock) clock.botSince = null;
+$("showLines").checked = store.get("showLines") !== false;
+
+const t = k => TEXT[lang][k];
+const save = () => store.set("game", { me, moves, clock, thinking, level: $("level").value });
+
+// --- Clock ---
+const clamp = (value, low, high, fallback) => Number.isFinite(value) ? Math.min(high, Math.max(low, value)) : fallback;
+function newClock() {
+  time.on = $("useClock").checked;
+  time.minutes = clamp(parseFloat($("minutes").value), 0.5, 180, 10);
+  time.increment = clamp(Math.round(parseFloat($("increment").value)), 0, 60, 0);
+  $("minutes").value = time.minutes; $("increment").value = time.increment;
+  store.set("time", time);
+  if (!time.on || $("level").value !== "max") return null;
+  const left = Math.round(time.minutes * 60000);
+  return { me: left, bot: left, inc: time.increment * 1000, since: null, botSince: null, flag: null };
+}
+const myTime = () => clock.me - (clock.since ? Date.now() - clock.since : 0);
+const botTime = () => clock.bot - (clock.botSince ? Date.now() - clock.botSince : 0);
+const over = () => state && state.over || clock && clock.flag;
+
+function outOfTime(who) {   // "me" or "bot"
+  // As in the real rules, it's a draw if the other side has only a king left.
+  const winner = (who === "me") === (me === "w") ? /[qrbnp]/ : /[QRBNP]/;
+  clock.flag = !winner.test(state.board) ? "timeDraw" : who === "me" ? "timeLose" : "timeWin";
+  clock[who] = 0; clock.since = clock.botSince = null;
+  selected = null; if ($("promo").open) $("promo").close();
+  save(); draw();
+}
+function clockText(ms) {
+  ms = Math.max(0, ms);
+  if (ms < 10000) return (Math.floor(ms / 100) / 10).toLocaleString(lang, { minimumFractionDigits: 1 });
+  const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), pad = n => String(n).padStart(2, "0");
+  return (h ? h + ":" + pad(Math.floor(s / 60) % 60) : Math.floor(s / 60)) + ":" + pad(s % 60);
+}
+function drawClock() {
+  document.body.classList.toggle("timed", !!clock);
+  for (const [id, left, running] of [["myClock", myTime, "since"], ["botClock", botTime, "botSince"]]) {
+    const el = $(id); el.hidden = !clock;
+    if (!clock) continue;
+    el.lastElementChild.textContent = clockText(left());
+    el.classList.toggle("running", !!clock[running]);
+    el.classList.toggle("low", left() < 20000);
+  }
+}
+setInterval(() => {
+  if (!clock) return;
+  if (clock.since && state && myTime() <= 0) outOfTime("me"); else drawClock();
+}, 100);
+
+let request = null;   // so a new game can stop the computer's thinking about the old one
+async function post(path, body) {
+  const r = await fetch(path, { method:"POST", headers:{ "Content-Type":"application/json" }, body:JSON.stringify(body), signal:request.signal });
+  if (!r.ok) throw new Error(r.status);
+  return r.json();
+}
+
+// Bring the game up to date with `moves`, then let the computer answer if it is its turn.
+async function sync() {
+  const id = game;
+  if (request) request.abort();
+  request = new AbortController();
+  busy = true; failed = false; draw();
+  try {
+    const now = await post("/api/state", { moves });
+    if (id !== game) return;
+    state = now; draw();
+    if (!over() && state.turn !== me) {
+      if (clock) clock.botSince = Date.now();
+      const [reply] = await Promise.all([
+        post("/api/bot", { moves, level: $("level").value,
+          clock: clock ? { left: Math.max(1, Math.round(clock.bot)), inc: clock.inc } : null }),
+        new Promise(r => setTimeout(r, 600))   // so the move doesn't appear instantly
+      ]);
+      if (id !== game) return;
+      state = reply; moves = reply.moves; thinking = reply.thinking;
+      if (clock) {   // charged for its real thinking time, not for the network or the short pause
+        clock.botSince = null;
+        clock.bot -= thinking.time;
+        if (clock.bot <= 0 && !state.over) outOfTime("bot"); else clock.bot += clock.inc;
+      }
+      if (thinking) Object.assign(thinking, { ply: moves.length - 1, played: moves[moves.length - 1] });
+    }
+  } catch { if (id !== game) return; failed = true; if (clock) clock.botSince = null; }
+  busy = false;
+  // The player's clock starts after their first move. It keeps running through a page reload.
+  if (clock && !failed && !over() && !clock.since && moves.length >= 2) clock.since = Date.now();
+  if (clock && over()) clock.since = null;
+  save(); draw();
+}
+
+function play(move) {
+  if (clock && over()) return;
+  if (clock) {
+    if (clock.since && myTime() <= 0) return outOfTime("me");
+    clock.me = myTime() + (clock.since ? clock.inc : 0); clock.since = null;
+  }
+  selected = null; moves = [...moves, move]; save(); sync(); }
+
+function tap(sq) {
+  if (busy || failed || !state || over()) return;
+  const options = selected ? state.legal.filter(m => m.startsWith(selected + sq)) : [];
+  if (options.length === 1) return play(options[0]);
+  if (options.length > 1) return promote(options);
+  selected = sq !== selected && state.legal.some(m => m.startsWith(sq)) ? sq : null;
+  draw();
+}
+
+function promote(options) {
+  const row = $("promo").firstElementChild;
+  row.replaceChildren(...["q","r","b","n"].map(p => {
+    const b = document.createElement("button"), img = new Image();
+    img.src = `/assets/${me}${p.toUpperCase()}.png`; img.alt = p.toUpperCase();
+    b.append(img);
+    b.onclick = () => { $("promo").close(); play(options.find(m => m[4] === p)); };
+    return b;
+  }));
+  $("promo").showModal();
+}
+
+// The squares are created once and only updated, so keyboard focus is kept.
+const squares = Array.from({ length: 64 }, () => {
+  const b = document.createElement("button"); b.className = "sq";
+  b.onclick = () => tap(b.dataset.sq); $("board").append(b); return b;
+});
+
+// Scores come from the computer's side; people see their own side (plus = you are ahead).
+function scoreText(score) {
+  const mine = -score || 0;
+  if (Math.abs(mine) > 90000) return (mine > 0 ? "+" : "−") + t("mate");
+  return (mine > 0 ? "+" : mine < 0 ? "−" : "") + (Math.abs(mine) / 100).toLocaleString(lang, { minimumFractionDigits: 2 });
+}
+
+const FIGURES = { K:"♚", Q:"♛", R:"♜", B:"♝", N:"♞" };   // no letters, so it reads the same in Polish and English
+function drawLines() {
+  $("linesBox").hidden = !$("showLines").checked;
+  const lines = thinking && thinking.lines || [];
+  $("lines").replaceChildren(...lines.map(line => {
+    const li = document.createElement("li"), b = document.createElement("b"), span = document.createElement("span");
+    let ply = thinking.ply;
+    b.textContent = scoreText(line.score);
+    span.textContent = line.steps.map((step, i) => {
+      const number = ply % 2 === 0 ? (ply / 2 + 1) + ". " : i === 0 ? (ply + 1) / 2 + "… " : "";
+      ply++;
+      return number + step.replace(/[KQRBN]/g, c => FIGURES[c] + "\uFE0E");
+    }).join(" ");
+    li.classList.toggle("played", line.move === thinking.played);
+    li.append(b, span);
+    return li;
+  }));
+  $("note").textContent = !lines.length ? t("noLines") : thinking.score < lines[0].score ? t("weaker") : "";
+}
+
+function draw() {
+  document.documentElement.lang = lang;
+  document.querySelectorAll("[data-t]").forEach(e => e.textContent = t(e.dataset.t));
+  $("lang").textContent = t("other");
+  const last = moves[moves.length - 1] || "";
+  const targets = selected && state ? state.legal.filter(m => m.startsWith(selected)).map(m => m.slice(2,4)) : [];
+  squares.forEach((el, i) => {
+    const at = me === "w" ? i : 63 - i;               // index into the board string, a8 first
+    const sq = "abcdefgh"[at % 8] + (8 - (at >> 3));
+    const p = state ? state.board[at] : ".";
+    el.dataset.sq = sq;
+    el.className = "sq";
+    el.classList.toggle("dark", (at + (at >> 3)) % 2 === 1);
+    el.classList.toggle("last", last.slice(0,2) === sq || last.slice(2,4) === sq);
+    el.classList.toggle("check", !!state && state.check && p === (state.turn === "w" ? "K" : "k"));
+    el.classList.toggle("sel", selected === sq);
+    el.classList.toggle("target", targets.includes(sq));
+    el.classList.toggle("full", p !== ".");
+    el.setAttribute("aria-label", sq + (p === "." ? "" : " " + p));
+    const src = p === "." ? "" : `/assets/${p < "a" ? "w" : "b"}${p.toUpperCase()}.png`;
+    if ((el.dataset.src || "") !== src) {
+      el.dataset.src = src; el.replaceChildren();
+      if (src) { const img = new Image(); img.src = src; img.alt = ""; el.append(img); }
+    }
+  });
+
+  let msg = "";
+  if (failed) msg = t("error");
+  else if (state && state.over) msg = ["white","black"].includes(state.over) ? t(state.over[0] === me ? "win" : "lose") : t(state.over);
+  else if (clock && clock.flag) msg = t(clock.flag);
+  else if (busy) msg = t("thinking");
+  else if (state) msg = t(state.check ? "check" : "yourTurn");
+  $("status").textContent = msg;
+  $("timeBox").hidden = $("level").value !== "max";
+  $("timeFields").hidden = !$("useClock").checked;
+  drawClock();
+  $("undo").disabled = busy || !!clock || moves.length < (me === "w" ? 1 : 2);
+
+  if (thinking) {
+    const n = thinking.nodes.toLocaleString(lang), s = (thinking.time < 10 ? "\u003c " : "") + (Math.max(thinking.time, 10) / 1000).toLocaleString(lang, { maximumFractionDigits: thinking.time < 10000 ? 2 : 0 });
+    $("thoughts").innerHTML = thinking.depth > 1 ? t("stats")(n, thinking.depth, s) : t("stats1")(n, s);
+  } else $("thoughts").textContent = t("idle");
+  let share = thinking ? 100 / (1 + Math.exp(thinking.score / 250)) : 50;   // your share of the bar
+  if (state && ["white","black"].includes(state.over)) share = state.over[0] === me ? 100 : 0;
+  $("fill").style.width = share + "%";
+  const mated = state && ["white","black"].includes(state.over);
+  $("score").textContent = mated ? (state.over[0] === me ? "+" : "−") + t("mate")
+    : state && state.over ? scoreText(0) : thinking ? scoreText(thinking.score) : "–";
+  $("score").title = t("scoreHelp");
+  drawLines();
+}
+
+$("status").onclick = () => failed && sync();
+$("new").onclick = () => { game++; me = $("colour").value; moves = []; thinking = null; selected = null; clock = newClock(); save(); sync(); };
+$("undo").onclick = () => {
+  game++; selected = null; thinking = null;
+  // Go back to the player's previous turn, whether or not the computer has answered.
+  const mine = (moves.length % 2 === 0) === (me === "w");
+  moves = moves.slice(0, mine ? -2 : -1); save(); sync();
+};
+$("level").onchange = () => { save(); draw(); };
+$("useClock").onchange = draw;
+$("showLines").onchange = () => { store.set("showLines", $("showLines").checked); drawLines(); };
+$("lang").onclick = () => { lang = lang === "pl" ? "en" : "pl"; store.set("lang", lang); draw(); };
+sync();
+</script>
+</body>
+</html>

@@ -52,3 +52,15 @@ make -j
 
 ./ChessGUI - play against this engine in aa gui form
 ./ChessEngine - engine with UCI communication
+```
+
+## Playing in the Browser
+
+Anyone on the same Wi-Fi can play against the engine from a phone or computer. The server needs only Python 3 and the built engine:
+
+```bash
+cmake --build build --target ChessEngine
+python3 web/server.py
+```
+
+It prints the address to open on other devices. Several people can play at once, each in their own game. On "Full power" you can play with a clock (minutes per player plus seconds per move), and the engine plans its thinking time from what it has left. The server has no login, so run it only on a network you trust.
