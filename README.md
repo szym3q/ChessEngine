@@ -56,6 +56,18 @@ make -j
 
 The engine uses one thread by default. In a UCI chess program, set the `Threads` option to let it search on more cores.
 
+## The Desktop Window
+
+The first screen has everything you can choose:
+* **Computer:** five levels from Beginner to Full power, the same as in the browser.
+* **Clock:** no clock, a preset like 3 + 2 (minutes per player + seconds added per move), or your own times. Your clock starts after your first move. With a clock you can't take moves back.
+* **Thinking time** and **CPU threads:** how much the computer may use on Full power and on the analysis board. On Full power with a clock, it plans its time from the clock instead.
+* **Paste position:** analyses a position (FEN) from the clipboard.
+
+Level, thinking time and threads can also be changed during a game. Games end by checkmate, stalemate, repeating a position three times, the 50-move rule, too few pieces to checkmate, or time.
+
+Keys: Left/Right take moves back and forward, Up/Down change the level (thinking time on the analysis board), Space pauses the computer so you can move for both sides, F flips the board, Esc goes to the menu.
+
 ## Playing in the Browser
 
 Anyone on the same Wi-Fi can play against the engine from a phone or computer. The server needs only Python 3 and the built engine:

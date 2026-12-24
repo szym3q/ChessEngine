@@ -1,16 +1,25 @@
 #include "Renderer.h"
+#include "Thinking.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <iostream>
 
-Renderer::Renderer() {}
+static const float SQUARE = 100, BOARD = 800, WIDTH = 1200, HEIGHT = 800;
+
+static const sf::Color BACKGROUND(38, 36, 33), PANEL(50, 47, 43), BUTTON(70, 66, 61), HOVER(88, 83, 77);
+static const sf::Color GREEN(118, 150, 86), GREEN_HOVER(136, 170, 101), TEXT(240, 240, 236), DIM(165, 160, 152), FAINT(105, 100, 94);
+static const sf::Color RED(200, 72, 56), YELLOW(247, 214, 90);
+static const sf::Color LIGHT_SQUARE(238, 238, 210), DARK_SQUARE(118, 150, 86);
 
 bool Renderer::loadAssets() {
-    pieceTextures['P'].loadFromFile("assets/wP.png"); pieceTextures['N'].loadFromFile("assets/wN.png");
-    pieceTextures['B'].loadFromFile("assets/wB.png"); pieceTextures['R'].loadFromFile("assets/wR.png");
-    pieceTextures['Q'].loadFromFile("assets/wQ.png"); pieceTextures['K'].loadFromFile("assets/wK.png");
-    pieceTextures['p'].loadFromFile("assets/bP.png"); pieceTextures['n'].loadFromFile("assets/bN.png");
-    pieceTextures['b'].loadFromFile("assets/bB.png"); pieceTextures['r'].loadFromFile("assets/bR.png");
-    pieceTextures['q'].loadFromFile("assets/bQ.png"); pieceTextures['k'].loadFromFile("assets/bK.png");
-    
+    for (char piece : std::string("PNBRQKpnbrqk")) {
+        const bool white = piece >= 'A' && piece <= 'Z';
+        const char letter = white ? piece : piece - 'a' + 'A';
+        sf::Texture& texture = pieceTextures[piece];
+        texture.loadFromFile(std::string("assets/") + (white ? "w" : "b") + letter + ".png");
+        texture.setSmooth(true);
+    }
     if (!font.loadFromFile("assets/font.ttf")) {
         std::cout << "WARNING: Could not load assets/font.ttf.\n";
         return false;
@@ -18,251 +27,298 @@ bool Renderer::loadAssets() {
     return true;
 }
 
-void Renderer::drawGame(sf::RenderWindow& window, const GameState& currentState, int selectedSquare,
-              bool engineEnabled, int engineDepth, int gameStatus, 
-              const std::string& topMovesText, const std::vector<std::string>& moveNotationHistory, 
-              int currentTurn, int scrollOffset, bool boardFlipped, float currentEval, 
-              const std::vector<int>& validMoves, bool isAnalysisBoard) {
-                  
-    window.clear(sf::Color(30, 30, 30)); 
-    
-    sf::Color lightSquare(238, 238, 210);
-    sf::Color darkSquare(118, 150, 86);
-    sf::Color highlightSquare(186, 202, 68);
+// --- BUILDING BLOCKS ---
+void Renderer::text(sf::RenderWindow& window, const std::string& string, float x, float middleY, int size, sf::Color color, Align align) {
+    sf::Text t(string, font, size);
+    t.setFillColor(color);
+    const float width = t.getLocalBounds().width;
+    if (align == Align::Center) x -= width / 2;
+    if (align == Align::Right) x -= width;
+    t.setPosition(std::round(x), std::round(middleY - size * 0.62f));
+    window.draw(t);
+}
 
-    for (int rank = 0; rank < 8; rank++) {
-        for (int file = 0; file < 8; file++) {
-            int visualFile = boardFlipped ? 7 - file : file;
-            int visualRank = boardFlipped ? rank : 7 - rank;
+void Renderer::box(sf::RenderWindow& window, sf::FloatRect area, sf::Color color) {
+    sf::RectangleShape shape({area.width, area.height});
+    shape.setPosition(area.left, area.top);
+    shape.setFillColor(color);
+    window.draw(shape);
+}
 
-            sf::RectangleShape square(sf::Vector2f(SQUARE_SIZE, SQUARE_SIZE));
-            square.setPosition(visualFile * SQUARE_SIZE, visualRank * SQUARE_SIZE);
-            bool isLightSquare = (rank + file) % 2 != 0;
-            square.setFillColor(isLightSquare ? lightSquare : darkSquare);
-            if (rank * 8 + file == selectedSquare) square.setFillColor(highlightSquare); 
-            window.draw(square);
+void Renderer::button(sf::RenderWindow& window, sf::FloatRect area, const std::string& label, Click click, sf::Vector2f mouse,
+                      Style style, bool enabled, int size) {
+    const bool hover = enabled && area.contains(mouse);
+    const sf::Color color = !enabled ? PANEL : style == Style::Normal ? (hover ? HOVER : BUTTON) : (hover ? GREEN_HOVER : GREEN);
+    box(window, area, color);
+    text(window, label, area.left + area.width / 2, area.top + area.height / 2, size, enabled ? TEXT : FAINT, Align::Center);
+    if (enabled) buttons.push_back({area, click});
+}
 
-            sf::Color textColor = isLightSquare ? darkSquare : lightSquare;
-            if (visualRank == 7) { 
-                sf::Text fileText;
-                fileText.setFont(font);
-                fileText.setCharacterSize(18);
-                fileText.setFillColor(textColor);
-                fileText.setString(std::string(1, 'a' + file));
-                fileText.setPosition(visualFile * SQUARE_SIZE + 82, visualRank * SQUARE_SIZE + 75);
-                window.draw(fileText);
-            }
-            if (visualFile == 0) { 
-                sf::Text rankText;
-                rankText.setFont(font);
-                rankText.setCharacterSize(18);
-                rankText.setFillColor(textColor);
-                rankText.setString(std::string(1, '1' + rank));
-                rankText.setPosition(visualFile * SQUARE_SIZE + 5, visualRank * SQUARE_SIZE + 5);
-                window.draw(rankText);
-            }
-        }
+void Renderer::stepper(sf::RenderWindow& window, sf::FloatRect area, const std::string& value, Action action, sf::Vector2f mouse, bool enabled) {
+    const float side = area.height;
+    box(window, area, PANEL);
+    button(window, {area.left, area.top, side, side}, "-", {action, -1}, mouse, Style::Normal, enabled, 24);
+    button(window, {area.left + area.width - side, area.top, side, side}, "+", {action, 1}, mouse, Style::Normal, enabled, 24);
+    text(window, value, area.left + area.width / 2, area.top + side / 2, 20, enabled ? TEXT : FAINT, Align::Center);
+}
+
+Click Renderer::clickAt(sf::Vector2f point) const {
+    for (const auto& b : buttons) if (b.area.contains(point)) return b.click;
+    return {};
+}
+
+int Renderer::squareAt(sf::Vector2f point, bool flipped) {
+    if (point.x < 0 || point.y < 0 || point.x >= BOARD || point.y >= BOARD) return -1;
+    const int x = static_cast<int>(point.x / SQUARE), y = static_cast<int>(point.y / SQUARE);
+    return flipped ? y * 8 + 7 - x : (7 - y) * 8 + x;
+}
+
+// --- FORMATTING ---
+static std::string formatSeconds(int ms) {
+    char s[24];
+    std::snprintf(s, sizeof s, ms % 1000 ? "%.1f s" : "%.0f s", ms / 1000.0);
+    return s;
+}
+
+static std::string formatClock(int ms) {
+    char s[24];
+    ms = std::max(0, ms);
+    if (ms >= 3600000) std::snprintf(s, sizeof s, "%d:%02d:%02d", ms / 3600000, ms / 60000 % 60, ms / 1000 % 60);
+    else if (ms >= 20000) std::snprintf(s, sizeof s, "%d:%02d", ms / 60000, ms / 1000 % 60);
+    else std::snprintf(s, sizeof s, "0:%02d.%d", ms / 1000, ms / 100 % 10);
+    return s;
+}
+
+// --- NEW GAME SCREEN ---
+void Renderer::drawSetup(sf::RenderWindow& window, const Settings& s, const std::string& message, sf::Vector2f mouse) {
+    buttons.clear();
+    window.clear(BACKGROUND);
+    text(window, "C++ CHESS ENGINE", WIDTH / 2, 62, 52, TEXT, Align::Center);
+
+    const Level& level = LEVELS[s.level];
+    const float LEFT = 110, X = 330, H = 50, GAP = 10;
+    auto label = [&](const std::string& name, float y) { text(window, name, LEFT, y + H / 2, 22, TEXT); };
+    auto hint = [&](const std::string& words, float x, float middleY) { text(window, words, x, middleY, 17, DIM); };
+    // A row of buttons of which one is chosen
+    auto choices = [&](const std::vector<std::string>& names, float y, float width, Action action, int chosen) {
+        for (size_t i = 0; i < names.size(); i++)
+            button(window, {X + i * (width + GAP), y, width, H}, names[i], {action, static_cast<int>(i)}, mouse,
+                   static_cast<int>(i) == chosen ? Style::Chosen : Style::Normal);
+    };
+
+    label("You play", 125);
+    choices({"White", "Black", "Random"}, 125, 144, Action::PickColor, s.color);
+
+    label("Computer", 205);
+    std::vector<std::string> names;
+    for (const auto& l : LEVELS) names.push_back(l.name);
+    choices(names, 205, 144, Action::PickLevel, s.level);
+    hint(level.description, X, 272);
+
+    label("Clock", 305);
+    std::vector<std::string> clocks;
+    int preset = s.useClock ? -1 : 0;
+    for (const auto& c : CLOCKS) {
+        if (s.useClock && c.minutes == s.minutes && c.increment == s.increment) preset = clocks.size();
+        clocks.push_back(c.name);
+    }
+    choices(clocks, 305, 118.5f, Action::PickClock, preset);
+    if (s.useClock) {
+        stepper(window, {X, 367, 200, H}, std::to_string(s.minutes) + " min", Action::StepMinutes, mouse);
+        hint("each", X + 212, 392);
+        stepper(window, {X + 290, 367, 200, H}, std::to_string(s.increment) + " s", Action::StepIncrement, mouse);
+        hint("added after every move", X + 502, 392);
+    } else {
+        hint("Minutes for each player + seconds added after every move", X, 392);
     }
 
-    for (int sq : validMoves) {
-        int visualFile = boardFlipped ? 7 - (sq % 8) : (sq % 8);
-        int visualRank = boardFlipped ? (sq / 8) : 7 - (sq / 8);
-        sf::CircleShape dot(15);
-        dot.setFillColor(sf::Color(0, 0, 0, 60)); 
-        dot.setPosition(visualFile * SQUARE_SIZE + 35, visualRank * SQUARE_SIZE + 35);
-        window.draw(dot);
+    label("Thinking time", 455);
+    const bool usesTime = level.fullPower && !s.useClock;
+    stepper(window, {X, 455, 240, H}, formatSeconds(s.moveTimeMs), Action::StepMoveTime, mouse);
+    hint(usesTime ? "for each move of the computer" : s.useClock && level.fullPower ? "for analysis only: in the game the clock decides"
+                                                                                  : "for analysis only: this level answers at once", X + 256, 480);
+
+    label("CPU threads", 527);
+    stepper(window, {X, 527, 240, H}, std::to_string(s.threads) + " of " + std::to_string(s.maxThreads), Action::StepThreads, mouse);
+    hint(level.fullPower ? "more is stronger, but warmer and louder" : "for analysis only: this level needs just one", X + 256, 552);
+
+    button(window, {X, 622, 298, 70}, "Start game", {Action::StartGame}, mouse, Style::Main, true, 28);
+    button(window, {X + 308, 622, 221, 70}, "Analysis board", {Action::StartAnalysis}, mouse);
+    button(window, {X + 539, 622, 221, 70}, "Paste position", {Action::LoadPosition}, mouse);
+    if (message.empty()) hint("Paste position analyses a position (FEN) you copied from another program", X, 722);
+    else text(window, message, X, 722, 18, YELLOW);
+}
+
+// --- GAME SCREEN ---
+void Renderer::drawBoard(sf::RenderWindow& window, const GameView& view) {
+    auto place = [&](int sq) {
+        const int file = sq % 8, rank = sq / 8;
+        return sf::Vector2f((view.flipped ? 7 - file : file) * SQUARE, (view.flipped ? rank : 7 - rank) * SQUARE);
+    };
+    auto cover = [&](int sq, sf::Color color) { box(window, {place(sq), {SQUARE, SQUARE}}, color); };
+
+    for (int sq = 0; sq < 64; sq++) {
+        const bool light = (sq / 8 + sq % 8) % 2 != 0;
+        cover(sq, light ? LIGHT_SQUARE : DARK_SQUARE);
+    }
+    if (view.lastMove) for (int sq : {view.lastMove->from, view.lastMove->to}) cover(sq, sf::Color(255, 230, 60, 110));
+    if (view.checkedKing >= 0) cover(view.checkedKing, sf::Color(225, 50, 40, 150));
+    if (view.selectedSquare >= 0) cover(view.selectedSquare, sf::Color(255, 235, 60, 170));
+
+    for (int i = 0; i < 8; i++) { // coordinates along the left and bottom edge
+        const int file = view.flipped ? 7 - i : i, rank = view.flipped ? i : 7 - i;
+        text(window, std::string(1, 'a' + file), i * SQUARE + 92, 788, 16, i % 2 ? DARK_SQUARE : LIGHT_SQUARE, Align::Right);
+        text(window, std::string(1, '1' + rank), 5, i * SQUARE + 13, 16, i % 2 ? LIGHT_SQUARE : DARK_SQUARE);
     }
 
     for (int sq = 0; sq < 64; sq++) {
-        char piece = currentState.board.getPieceAt(static_cast<Square>(sq));
-        if (piece != '.') {
-            sf::Sprite sprite(pieceTextures[piece]);
-            float scale = (float)SQUARE_SIZE / sprite.getTexture()->getSize().x;
-            sprite.setScale(scale, scale);
-            sprite.setPosition((boardFlipped ? 7 - (sq % 8) : (sq % 8)) * SQUARE_SIZE, 
-                               (boardFlipped ? (sq / 8) : 7 - (sq / 8)) * SQUARE_SIZE);
-            window.draw(sprite);
-        }
+        const char piece = view.state->board.getPieceAt(static_cast<Square>(sq));
+        if (piece == '.') continue;
+        sf::Sprite sprite(pieceTextures[piece]);
+        const float scale = SQUARE / std::max(1u, sprite.getTexture()->getSize().x);
+        sprite.setScale(scale, scale);
+        sprite.setPosition(place(sq));
+        window.draw(sprite);
     }
-
-    int uiOffset = isAnalysisBoard ? 45 : 15; 
-    if (isAnalysisBoard) {
-        int barH = 760;
-        sf::RectangleShape evalBg(sf::Vector2f(20, barH));
-        evalBg.setPosition(BOARD_SIZE + 10, 20);
-        evalBg.setFillColor(sf::Color(40, 40, 40)); 
-        window.draw(evalBg);
-
-        float clampedEval = std::max(-8.0f, std::min(8.0f, currentEval));
-        float whiteHeight = barH * (0.5f + (clampedEval / 16.0f));
-        sf::RectangleShape evalFg(sf::Vector2f(20, whiteHeight));
-        evalFg.setPosition(BOARD_SIZE + 10, 20 + barH - whiteHeight);
-        evalFg.setFillColor(sf::Color(220, 220, 220)); 
-        window.draw(evalFg);
-    }
-
-    // Dynamic UI Text
-    sf::Text uiText;
-    uiText.setFont(font);
-    uiText.setCharacterSize(22);
-    uiText.setFillColor(sf::Color::White);
-    uiText.setPosition(BOARD_SIZE + uiOffset, 10);
-    
-    std::string menu = "=== SETTINGS ===\n";
-    menu += "Mode:   " + std::string(isAnalysisBoard ? "Analysis" : "Play vs Computer") + "\n";
-    menu += "Engine: " + std::string(engineEnabled ? "ON" : "OFF") + "\n";
-    menu += "Depth:  " + std::to_string(engineDepth) + "\n";
-    menu += "Undo / Redo: Left / Right Arrow\n\n";
-    
-    if (isAnalysisBoard) menu += "=== TOP 4 MOVES ===\n" + topMovesText + "\n";
-    menu += "=== MOVE LIST ===";
-    uiText.setString(menu);
-    window.draw(uiText);
-
-    // Dynamic Move List Placement to prevent overlapping
-    int listStartY = isAnalysisBoard ? 380 : 230; 
-    for (size_t i = 0; i < moveNotationHistory.size(); i += 2) {
-        int yPos = listStartY + ((i / 2) * 25) - scrollOffset;
-        if (yPos > (isAnalysisBoard ? 360 : 210) && yPos < WINDOW_HEIGHT - 10) {
-            sf::Text moveText;
-            moveText.setFont(font);
-            moveText.setCharacterSize(20);
-            moveText.setFillColor((int)i == currentTurn - 1 || (int)i + 1 == currentTurn - 1 ? sf::Color::Yellow : sf::Color(200, 200, 200));
-
-            std::string line = std::to_string((i / 2) + 1) + ". " + moveNotationHistory[i];
-            if (i + 1 < moveNotationHistory.size()) {
-                while (line.length() < 18) line += " ";
-                line += moveNotationHistory[i + 1];
-            }
-            moveText.setString(line);
-            moveText.setPosition(BOARD_SIZE + uiOffset + 5, yPos);
-            window.draw(moveText);
-        }
-    }
-
-    if (gameStatus != 0) {
-        sf::RectangleShape overlay(sf::Vector2f(BOARD_SIZE, WINDOW_HEIGHT));
-        overlay.setFillColor(sf::Color(0, 0, 0, 150)); 
-        window.draw(overlay);
-
-        sf::Text overText;
-        overText.setFont(font);
-        overText.setCharacterSize(60);
-        overText.setFillColor(sf::Color::Yellow);
-        if (gameStatus == 1) overText.setString("WHITE WINS!");
-        else if (gameStatus == 2) overText.setString("BLACK WINS!");
-        else if (gameStatus == 3) overText.setString("STALEMATE!");
-        overText.setPosition(BOARD_SIZE / 2 - overText.getGlobalBounds().width / 2, WINDOW_HEIGHT / 2 - 50);
-        window.draw(overText);
+    for (int sq : view.destinations) {
+        const float radius = 15;
+        sf::CircleShape dot(radius);
+        dot.setFillColor(sf::Color(20, 20, 20, 95));
+        dot.setPosition(place(sq) + sf::Vector2f(SQUARE / 2 - radius, SQUARE / 2 - radius));
+        window.draw(dot);
     }
 }
 
-void Renderer::drawMenu(sf::RenderWindow& window) {
-    window.clear(sf::Color(40, 40, 50)); 
+void Renderer::drawPlayer(sf::RenderWindow& window, const PlayerView& player, float y) {
+    const sf::FloatRect area(BOARD + 14, y, WIDTH - BOARD - 28, 56);
+    box(window, area, PANEL);
+    if (player.active) box(window, {area.left, y, 5, area.height}, GREEN);
+    text(window, player.name, area.left + 18, y + 28, 20, player.active ? TEXT : DIM);
+    if (!player.showClock) return;
+    const bool low = player.timeLeftMs < 20000;
+    const sf::FloatRect clock(area.left + area.width - 128, y + 6, 122, 44);
+    if (player.active) box(window, clock, low ? RED : GREEN);
+    text(window, formatClock(player.timeLeftMs), clock.left + 112, y + 28, 25, player.active ? TEXT : low ? RED : DIM, Align::Right);
+}
 
-    sf::Text title;
-    title.setFont(font);
-    title.setCharacterSize(80);
-    title.setFillColor(sf::Color::White);
-    title.setString("C++ CHESS ENGINE");
-    title.setPosition(WINDOW_WIDTH / 2 - title.getGlobalBounds().width / 2, 100);
-    window.draw(title);
+void Renderer::drawMoveList(sf::RenderWindow& window, const GameView& view, sf::FloatRect area) {
+    box(window, area, PANEL);
+    const float rowHeight = 26;
+    const int visible = static_cast<int>((area.height - 12) / rowHeight);
+    const int first = view.firstMoveIsBlack; // Black's first move goes in the right column
+    const int rows = (static_cast<int>(view.moves.size()) + first + 1) / 2;
+    const int currentRow = std::max(0, view.currentMove - 1 + first) / 2;
+    // Keep the current move in view, unless the mouse wheel moved the list
+    const int top = std::clamp(currentRow - visible + 1 - view.scroll, 0, std::max(0, rows - visible));
 
-    std::string labels[4] = { "1. Play as White", "2. Play as Black", "3. Analysis Board (Start Position)", "4. Load FEN from Clipboard" };
+    for (int row = top; row < std::min(rows, top + visible); row++) {
+        const float y = area.top + 6 + (row - top) * rowHeight + rowHeight / 2;
+        text(window, std::to_string(row + 1) + ".", area.left + 46, y, 17, FAINT, Align::Right);
+        for (int column = 0; column < 2; column++) {
+            const int i = row * 2 + column - first;
+            if (i < 0 || i >= static_cast<int>(view.moves.size())) continue;
+            const float x = area.left + 62 + column * 150;
+            const bool current = i == view.currentMove - 1;
+            if (current) box(window, {x - 8, y - rowHeight / 2 + 1, 140, rowHeight - 2}, HOVER);
+            text(window, view.moves[i], x, y, 18, current ? TEXT : i < view.currentMove ? DIM : FAINT);
+        }
+    }
+    if (view.moves.empty()) text(window, "No moves yet", area.left + area.width / 2, area.top + area.height / 2, 18, FAINT, Align::Center);
+}
 
+void Renderer::drawPanel(sf::RenderWindow& window, const GameView& view, sf::Vector2f mouse) {
+    const Settings& s = *view.settings;
+    const float X = BOARD + 14, W = WIDTH - BOARD - 28;
+    float listTop = 80;
+
+    if (view.analysis) {
+        // Evaluation bar, with White's share at White's side of the board
+        const sf::FloatRect bar(X, 14, 18, 206);
+        const float white = bar.height * (0.5f + std::clamp(view.evaluation, -8.0f, 8.0f) / 16);
+        box(window, bar, sf::Color(20, 20, 20));
+        box(window, {bar.left, view.flipped ? bar.top : bar.top + bar.height - white, bar.width, white}, sf::Color(230, 230, 230));
+        box(window, {X + 28, 14, W - 28, 206}, PANEL);
+        text(window, "Best moves", X + 44, 36, 20, TEXT);
+        for (size_t i = 0; i < view.lines.size(); i++) text(window, view.lines[i], X + 44, 70 + i * 28, 18, i == 0 ? TEXT : DIM);
+        text(window, view.status, X + 44, 200, 16, DIM);
+        listTop = 230;
+    } else {
+        const int top = view.flipped ? 0 : 1; // whose pieces are at the top
+        drawPlayer(window, view.players[top], 14);
+        drawPlayer(window, view.players[top ^ 1], 730);
+        text(window, view.status, X + 4, 474, 18, view.end == GameEnd::None ? DIM : YELLOW);
+    }
+    const float listBottom = view.analysis ? 480 : 454;
+    drawMoveList(window, view, {X, listTop, W, listBottom - listTop});
+
+    // Settings that can change during the game
+    float y = view.analysis ? 552 : 496;
+    auto setting = [&](const std::string& name, const std::string& value, Action action, bool enabled) {
+        text(window, name, X + 4, y + 20, 18, enabled ? TEXT : FAINT);
+        stepper(window, {X + 140, y, W - 140, 40}, value, action, mouse, enabled);
+        y += 48;
+    };
+    const Level& level = LEVELS[s.level];
+    if (!view.analysis) setting("Level", level.name, Action::StepLevel, true);
+    const bool usesTime = view.analysis || (level.fullPower && !s.useClock);
+    setting("Thinking time", usesTime ? formatSeconds(s.moveTimeMs) : level.fullPower ? "by the clock" : "not needed", Action::StepMoveTime, usesTime);
+    const bool usesThreads = view.analysis || level.fullPower;
+    setting("CPU threads", usesThreads ? std::to_string(s.threads) + " of " + std::to_string(s.maxThreads) : "1", Action::StepThreads, usesThreads);
+
+    const float rowY = view.analysis ? 668 : 648, quarter = (W - 24) / 4;
+    button(window, {X, rowY, quarter, 44}, "Undo", {Action::Undo}, mouse, Style::Normal, view.canUndo, 18);
+    button(window, {X + quarter + 8, rowY, quarter, 44}, "Redo", {Action::Redo}, mouse, Style::Normal, view.canRedo, 18);
+    button(window, {X + 2 * (quarter + 8), rowY, quarter, 44}, "Flip", {Action::Flip}, mouse, Style::Normal, true, 18);
+    button(window, {X + 3 * (quarter + 8), rowY, quarter, 44}, "Menu", {Action::OpenMenu}, mouse, Style::Normal, true, 18);
+    text(window, view.analysis ? "Left/Right: moves    Up/Down: time    F: flip    Esc: menu"
+               : s.useClock ? "Up/Down: level    F: flip    Esc: menu"
+                            : "Left/Right: undo, redo    Up/Down: level    Space: pause    F: flip", X + 4, view.analysis ? 732 : 711, 13, DIM);
+}
+
+void Renderer::drawEnd(sf::RenderWindow& window, const GameView& view, sf::Vector2f mouse) {
+    // A band across the middle, so the final position stays visible above and below it
+    box(window, {0, 300, BOARD, 200}, sf::Color(25, 24, 22, 225));
+    text(window, endTitle(view.end), BOARD / 2, 345, 48, YELLOW, Align::Center);
+    text(window, endReason(view.end), BOARD / 2, 394, 20, TEXT, Align::Center);
+    button(window, {BOARD / 2 - 255, 430, 160, 46}, "Play again", {Action::PlayAgain}, mouse, Style::Main);
+    button(window, {BOARD / 2 - 80, 430, 160, 46}, "Show board", {Action::HideResult}, mouse);
+    button(window, {BOARD / 2 + 95, 430, 160, 46}, "Menu", {Action::OpenMenu}, mouse);
+}
+
+void Renderer::drawGame(sf::RenderWindow& window, const GameView& view, sf::Vector2f mouse) {
+    buttons.clear();
+    window.clear(BACKGROUND);
+    drawBoard(window, view);
+    drawPanel(window, view, mouse);
+    if (view.end != GameEnd::None && !view.analysis && view.showResult) drawEnd(window, view, mouse);
+}
+
+// --- DIALOGS ---
+void Renderer::drawPromotion(sf::RenderWindow& window, Side side, sf::Vector2f mouse) {
+    buttons.clear();
+    box(window, {0, 0, WIDTH, HEIGHT}, sf::Color(0, 0, 0, 150));
+    const sf::FloatRect area(BOARD / 2 - 210, HEIGHT / 2 - 85, 420, 170);
+    box(window, area, BACKGROUND);
+    text(window, "Promote to", BOARD / 2, area.top + 30, 22, TEXT, Align::Center);
+    const std::string pieces = side == WHITE ? "QRBN" : "qrbn";
     for (int i = 0; i < 4; i++) {
-        sf::RectangleShape btn(sf::Vector2f(BUTTON_WIDTH, BUTTON_HEIGHT));
-        btn.setPosition(BUTTON_X, 300 + (i * 110));
-        btn.setFillColor(sf::Color(70, 130, 180)); 
-        btn.setOutlineThickness(2);
-        btn.setOutlineColor(sf::Color::White);
-        window.draw(btn);
-
-        sf::Text btnText;
-        btnText.setFont(font);
-        btnText.setCharacterSize(24);
-        btnText.setFillColor(sf::Color::White);
-        btnText.setString(labels[i]);
-        btnText.setPosition(BUTTON_X + BUTTON_WIDTH / 2 - btnText.getGlobalBounds().width / 2, 300 + (i * 110) + 25);
-        window.draw(btnText);
+        const sf::FloatRect cell(area.left + 14 + i * 99, area.top + 60, 95, 95);
+        button(window, cell, "", {Action::Promote, pieces[i]}, mouse);
+        sf::Sprite sprite(pieceTextures[pieces[i]]);
+        const float scale = cell.width / std::max(1u, sprite.getTexture()->getSize().x);
+        sprite.setScale(scale, scale);
+        sprite.setPosition(cell.left, cell.top);
+        window.draw(sprite);
     }
+    buttons.push_back({{0, 0, WIDTH, HEIGHT}, {Action::CancelPromotion}}); // anywhere else
 }
 
-int Renderer::getMenuSelection(int x, int y) {
-    if (x >= BUTTON_X && x <= BUTTON_X + BUTTON_WIDTH) {
-        if (y >= 300 && y <= 380) return 1;
-        if (y >= 410 && y <= 490) return 2;
-        if (y >= 520 && y <= 600) return 3;
-        if (y >= 630 && y <= 710) return 4;
-    }
-    return 0;
-}
-
-void Renderer::drawConfirmExit(sf::RenderWindow& window) {
-    sf::RectangleShape overlay(sf::Vector2f(WINDOW_WIDTH, WINDOW_HEIGHT));
-    overlay.setFillColor(sf::Color(0, 0, 0, 200)); 
-    window.draw(overlay);
-
-    sf::RectangleShape box(sf::Vector2f(400, 200));
-    box.setPosition(WINDOW_WIDTH / 2 - 200, WINDOW_HEIGHT / 2 - 100);
-    box.setFillColor(sf::Color(50, 50, 60));
-    box.setOutlineThickness(2);
-    box.setOutlineColor(sf::Color::White);
-    window.draw(box);
-
-    sf::Text text;
-    text.setFont(font);
-    text.setCharacterSize(24);
-    text.setFillColor(sf::Color::White);
-    text.setString("Exit to Menu?\n\nPress (Y) for Yes\nPress (N) for No");
-    text.setPosition(WINDOW_WIDTH / 2 - 80, WINDOW_HEIGHT / 2 - 50);
-    window.draw(text);
-}
-
-// NEW: Draw the Promotion Box
-void Renderer::drawPromotionDialog(sf::RenderWindow& window, int sideToMove) {
-    sf::RectangleShape overlay(sf::Vector2f(WINDOW_WIDTH, WINDOW_HEIGHT));
-    overlay.setFillColor(sf::Color(0, 0, 0, 180)); 
-    window.draw(overlay);
-
-    sf::RectangleShape box(sf::Vector2f(400, 150));
-    box.setPosition(BOARD_SIZE / 2 - 200, WINDOW_HEIGHT / 2 - 75);
-    box.setFillColor(sf::Color(50, 50, 60));
-    box.setOutlineThickness(2);
-    box.setOutlineColor(sf::Color::White);
-    window.draw(box);
-
-    sf::Text text;
-    text.setFont(font);
-    text.setCharacterSize(24);
-    text.setFillColor(sf::Color::White);
-    text.setString("Choose Promotion:");
-    text.setPosition(BOARD_SIZE / 2 - 100, WINDOW_HEIGHT / 2 - 60);
-    window.draw(text);
-
-    char pieces[4] = {'Q', 'R', 'B', 'N'};
-    if (sideToMove == 1) { // BLACK side
-        pieces[0] = 'q'; pieces[1] = 'r'; pieces[2] = 'b'; pieces[3] = 'n';
-    }
-
-    for (int i = 0; i < 4; i++) {
-        sf::Sprite s(pieceTextures[pieces[i]]);
-        float scale = 80.0f / s.getTexture()->getSize().x;
-        s.setScale(scale, scale);
-        s.setPosition(BOARD_SIZE / 2 - 180 + i * 90, WINDOW_HEIGHT / 2 - 20);
-        window.draw(s);
-    }
-}
-
-char Renderer::getPromotionSelection(int x, int y, int sideToMove) {
-    if (y >= (WINDOW_HEIGHT / 2 - 20) && y <= (WINDOW_HEIGHT / 2 + 60)) {
-        for (int i = 0; i < 4; i++) {
-            int startX = BOARD_SIZE / 2 - 180 + i * 90;
-            if (x >= startX && x <= startX + 80) {
-                char pieces[4] = {'Q', 'R', 'B', 'N'};
-                return (sideToMove == 1) ? std::tolower(pieces[i]) : pieces[i];
-            }
-        }
-    }
-    return '.';
+void Renderer::drawConfirmLeave(sf::RenderWindow& window, sf::Vector2f mouse) {
+    buttons.clear();
+    box(window, {0, 0, WIDTH, HEIGHT}, sf::Color(0, 0, 0, 150));
+    const sf::FloatRect area(WIDTH / 2 - 210, HEIGHT / 2 - 85, 420, 170);
+    box(window, area, BACKGROUND);
+    text(window, "Leave this game?", WIDTH / 2, area.top + 48, 26, TEXT, Align::Center);
+    button(window, {area.left + 20, area.top + 95, 185, 52}, "Leave (Y)", {Action::LeaveGame}, mouse);
+    button(window, {area.left + 215, area.top + 95, 185, 52}, "Keep playing (N)", {Action::StayInGame}, mouse, Style::Main);
 }

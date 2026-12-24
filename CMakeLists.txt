@@ -17,6 +17,7 @@ set(CORE_SOURCES
     src/uci.cpp
     src/Search.cpp
     src/Thinking.cpp
+    src/GameEnd.cpp
     src/Magics.cpp
 )
 
