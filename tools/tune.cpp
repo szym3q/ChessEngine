@@ -31,7 +31,8 @@
 enum : int {
     VALUE = 0, SQUARE = VALUE + 6, DOUBLED = SQUARE + 6 * 64, ISOLATED, PASSED,
     KNIGHT_MOBILITY = PASSED + 8, BISHOP_MOBILITY, ROOK_MOBILITY, OPEN_FILE, HALF_OPEN_FILE,
-    DANGER, COUNT = DANGER + 5
+    DANGER, KING_ATTACK = DANGER + 5, SAFE_CHECK = KING_ATTACK + 16, SHIELD = SAFE_CHECK + 4, STORM = SHIELD + 4,
+    COUNT = STORM + 5
 };
 using Weights = std::vector<double>; // [phase * COUNT + place]
 
@@ -51,6 +52,10 @@ template <typename Struct, typename Action> void forEachWeight(Struct& w, Action
         one(OPEN_FILE, w.rookOpenFile[phase]);
         one(HALF_OPEN_FILE, w.rookHalfOpenFile[phase]);
         for (int i = 0; i < 5; i++) one(DANGER + i, w.kingDanger[phase][i]);
+        for (int i = 0; i < 16; i++) one(KING_ATTACK + i, w.kingAttack[phase][i]);
+        for (int i = 0; i < 4; i++) one(SAFE_CHECK + i, w.safeCheck[phase][i]);
+        for (int i = 0; i < 4; i++) one(SHIELD + i, w.pawnShield[phase][i]);
+        for (int i = 0; i < 5; i++) one(STORM + i, w.pawnStorm[phase][i]);
     }
 }
 
@@ -61,6 +66,66 @@ struct Data {
     std::vector<Example> examples;
     std::vector<Occurrence> occurrences;
 };
+
+// Every square a piece attacks. Pawns: as if they belonged to this side
+Bitboard attacksFrom(int type, int sq, int side, Bitboard occupied) {
+    const Square s = static_cast<Square>(sq);
+    if (type == 1) return getKnightAttacks(s);
+    if (type == 2) return getBishopAttacks(s, occupied);
+    if (type == 3) return getRookAttacks(s, occupied);
+    if (type == 4) return getBishopAttacks(s, occupied) | getRookAttacks(s, occupied);
+    if (type == 5) return getKingAttacks(s);
+    Bitboard squares = 0;
+    const int rank = sq / 8 + (side == 0 ? 1 : -1);
+    for (int file : {sq % 8 - 1, sq % 8 + 1})
+        if (file >= 0 && file < 8 && rank >= 0 && rank < 8) squares |= 1ULL << (rank * 8 + file);
+    return squares;
+}
+
+// Everything about the safety of one side's king except pieces standing next to it
+void findKingSafety(const Board& b, int side, int* times) {
+    const Bitboard pieces[2][6] = {
+        {b.whitePawns, b.whiteKnights, b.whiteBishops, b.whiteRooks, b.whiteQueens, b.whiteKing},
+        {b.blackPawns, b.blackKnights, b.blackBishops, b.blackRooks, b.blackQueens, b.blackKing}};
+    const Occupancy all = b.getOccupancy();
+    const int sign = side == 0 ? 1 : -1, forward = sign;
+    const int king = __builtin_ctzll(pieces[side][5]), kingFile = king % 8, kingRank = king / 8;
+
+    Bitboard defended = 0, attacked[6] = {};
+    for (int t = 0; t < 6; t++)
+        for (Bitboard left = pieces[side][t]; left; left &= left - 1)
+            defended |= attacksFrom(t, __builtin_ctzll(left), side, all.allPieces);
+
+    int strength = 0;
+    const int strengths[6] = {0, 2, 2, 3, 5, 0};
+    for (int t = 1; t < 5; t++)
+        for (Bitboard left = pieces[side ^ 1][t]; left; left &= left - 1) {
+            const Bitboard squares = attacksFrom(t, __builtin_ctzll(left), side ^ 1, all.allPieces);
+            attacked[t] |= squares;
+            for (int sq = 0; sq < 64; sq++) {
+                const int ahead = (sq / 8 - kingRank) * forward;
+                if ((squares >> sq & 1) && std::abs(sq % 8 - kingFile) <= 1 && ahead >= -1 && ahead <= 2) strength += strengths[t];
+            }
+        }
+    times[KING_ATTACK + std::min(strength / 2, 15)] -= sign;
+
+    const Bitboard safe = ~(defended | (side == 0 ? all.blackPieces : all.whitePieces));
+    for (int t = 1; t < 5; t++)
+        if (attacked[t] & attacksFrom(t, king, side, all.allPieces) & safe) times[SAFE_CHECK + t - 1] -= sign;
+
+    const int middle = std::min(std::max(kingFile, 1), 6);
+    for (int file = middle - 1; file <= middle + 1; file++) {
+        int shield = 0, storm = 0; // ranks to the nearest pawn, 0 if there is none
+        for (int steps = 7; steps >= 1; steps--) {
+            const int rank = kingRank + steps * forward;
+            if (rank < 0 || rank > 7) continue;
+            if (pieces[side][0] >> (rank * 8 + file) & 1) shield = steps;
+            if (pieces[side ^ 1][0] >> (rank * 8 + file) & 1) storm = steps;
+        }
+        times[SHIELD + (shield ? std::min(shield, 3) - 1 : 3)] += sign;
+        times[STORM + (storm ? std::min(storm, 5) - 1 : 4)] += sign;
+    }
+}
 
 // The same things Evaluation::evaluate looks at, White's count minus Black's
 void findOccurrences(const Board& b, std::vector<Occurrence>& out) {
@@ -113,6 +178,7 @@ void findOccurrences(const Board& b, std::vector<Occurrence>& out) {
                 danger += std::abs(sq % 8 - king % 8) <= 1 && std::abs(sq / 8 - king / 8) <= 1;
             }
         times[DANGER + std::min(danger, 4)] += sign;
+        findKingSafety(b, side, times);
     }
     for (int i = 0; i < COUNT; i++)
         if (times[i]) out.push_back({static_cast<int16_t>(i), static_cast<int16_t>(times[i])});
@@ -208,6 +274,10 @@ std::string format(const EvalWeights& w) {
     pair("rookOpenFile", w.rookOpenFile);
     pair("rookHalfOpenFile", w.rookHalfOpenFile);
     lists("kingDanger", w.kingDanger[MG], w.kingDanger[EG], 5);
+    lists("kingAttack", w.kingAttack[MG], w.kingAttack[EG], 16);
+    lists("safeCheck", w.safeCheck[MG], w.safeCheck[EG], 4);
+    lists("pawnShield", w.pawnShield[MG], w.pawnShield[EG], 4);
+    lists("pawnStorm", w.pawnStorm[MG], w.pawnStorm[EG], 5);
     return s.str() + "};\n";
 }
 
@@ -303,8 +373,15 @@ int main(int argc, char** argv) {
             }
             w[phase * COUNT + VALUE + t] = t == 5 ? 0 : w[phase * COUNT + VALUE + t] + sum / n;
         }
-        const double none = w[phase * COUNT + DANGER]; // the same goes for having no enemy near the king
-        for (int i = 0; i < 5; i++) w[phase * COUNT + DANGER + i] -= none;
+        // The same goes for lists where exactly one entry always counts: make the harmless one 0
+        auto shift = [&](int first, int length, int harmless) {
+            const double value = w[phase * COUNT + first + harmless];
+            for (int i = 0; i < length; i++) w[phase * COUNT + first + i] -= value;
+        };
+        shift(DANGER, 5, 0);
+        shift(KING_ATTACK, 16, 0);
+        shift(SHIELD, 4, 3);
+        shift(STORM, 5, 4);
     }
 
     EvalWeights tuned{};
