@@ -31,6 +31,8 @@ void clearTT();     // Wipes the transposition table memory
 
 int quiescenceSearch(GameState& state, int alpha, int beta);
 
+int exchangeValue(const Board& board, const Move& move); // what a capture wins or loses, in centipawns
+
 bool isKingInCheck(const GameState& state);
 int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove = true);
 int checkGameOver(const GameState& state);

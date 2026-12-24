@@ -28,14 +28,18 @@ Bitboard getKingAttacks(Square sq) {
 }
 
 // --- MAIN MOVE GENERATOR ---
-std::vector<Move> MoveGen::generateMoves(const GameState& state) {
-    std::vector<Move> moves;
-    moves.reserve(50); 
+template <bool CAPTURES_ONLY>
+static MoveList generate(const GameState& state) {
+    MoveList moves;
 
     Occupancy occ = state.board.getOccupancy();
     Bitboard occupancy = occ.allPieces;
     Bitboard myPieces = (state.sideToMove == WHITE) ? occ.whitePieces : occ.blackPieces;
     Bitboard enemyPieces = (state.sideToMove == WHITE) ? occ.blackPieces : occ.whitePieces;
+
+    // Where pieces may go, and what stands there
+    Bitboard targets = CAPTURES_ONLY ? enemyPieces : ~myPieces;
+    auto pieceOn = [&](Square sq) { return getBit(enemyPieces, sq) ? state.board.getPieceAt(sq) : '.'; };
 
     // --- 1. PAWNS ---
     Bitboard pawns = (state.sideToMove == WHITE) ? state.board.whitePawns : state.board.blackPawns;
@@ -51,10 +55,12 @@ std::vector<Move> MoveGen::generateMoves(const GameState& state) {
                 Square to = static_cast<Square>(sq + 8);
                 if (sq >= A7) { // Promotion
                     moves.push_back({sq, to, pPiece, '.', 'Q'});
-                    moves.push_back({sq, to, pPiece, '.', 'R'});
-                    moves.push_back({sq, to, pPiece, '.', 'B'});
-                    moves.push_back({sq, to, pPiece, '.', 'N'});
-                } else {
+                    if (!CAPTURES_ONLY) {
+                        moves.push_back({sq, to, pPiece, '.', 'R'});
+                        moves.push_back({sq, to, pPiece, '.', 'B'});
+                        moves.push_back({sq, to, pPiece, '.', 'N'});
+                    }
+                } else if (!CAPTURES_ONLY) {
                     moves.push_back({sq, to, pPiece, '.', '.'});
                     // Double Push
                     if (sq >= A2 && sq <= H2 && !((p << 16) & occupancy)) {
@@ -90,10 +96,12 @@ std::vector<Move> MoveGen::generateMoves(const GameState& state) {
                 Square to = static_cast<Square>(sq - 8);
                 if (sq <= H2) { // Promotion
                     moves.push_back({sq, to, pPiece, '.', 'q'});
-                    moves.push_back({sq, to, pPiece, '.', 'r'});
-                    moves.push_back({sq, to, pPiece, '.', 'b'});
-                    moves.push_back({sq, to, pPiece, '.', 'n'});
-                } else {
+                    if (!CAPTURES_ONLY) {
+                        moves.push_back({sq, to, pPiece, '.', 'r'});
+                        moves.push_back({sq, to, pPiece, '.', 'b'});
+                        moves.push_back({sq, to, pPiece, '.', 'n'});
+                    }
+                } else if (!CAPTURES_ONLY) {
                     moves.push_back({sq, to, pPiece, '.', '.'});
                     // Double Push
                     if (sq >= A7 && sq <= H7 && !((p >> 16) & occupancy)) {
@@ -131,10 +139,10 @@ std::vector<Move> MoveGen::generateMoves(const GameState& state) {
     char nPiece = (state.sideToMove == WHITE) ? 'N' : 'n';
     while (knights) {
         Square sq = static_cast<Square>(__builtin_ctzll(knights));
-        Bitboard attacks = getKnightAttacks(sq) & ~myPieces;
+        Bitboard attacks = getKnightAttacks(sq) & targets;
         while (attacks) {
             Square to = static_cast<Square>(__builtin_ctzll(attacks));
-            moves.push_back({sq, to, nPiece, state.board.getPieceAt(to), '.'});
+            moves.push_back({sq, to, nPiece, pieceOn(to), '.'});
             attacks &= attacks - 1;
         }
         knights &= knights - 1;
@@ -145,10 +153,10 @@ std::vector<Move> MoveGen::generateMoves(const GameState& state) {
     char bPiece = (state.sideToMove == WHITE) ? 'B' : 'b';
     while (bishops) {
         Square sq = static_cast<Square>(__builtin_ctzll(bishops));
-        Bitboard attacks = getBishopAttacks(sq, occupancy) & ~myPieces;
+        Bitboard attacks = getBishopAttacks(sq, occupancy) & targets;
         while (attacks) {
             Square to = static_cast<Square>(__builtin_ctzll(attacks));
-            moves.push_back({sq, to, bPiece, state.board.getPieceAt(to), '.'});
+            moves.push_back({sq, to, bPiece, pieceOn(to), '.'});
             attacks &= attacks - 1;
         }
         bishops &= bishops - 1;
@@ -159,10 +167,10 @@ std::vector<Move> MoveGen::generateMoves(const GameState& state) {
     char rPiece = (state.sideToMove == WHITE) ? 'R' : 'r';
     while (rooks) {
         Square sq = static_cast<Square>(__builtin_ctzll(rooks));
-        Bitboard attacks = getRookAttacks(sq, occupancy) & ~myPieces;
+        Bitboard attacks = getRookAttacks(sq, occupancy) & targets;
         while (attacks) {
             Square to = static_cast<Square>(__builtin_ctzll(attacks));
-            moves.push_back({sq, to, rPiece, state.board.getPieceAt(to), '.'});
+            moves.push_back({sq, to, rPiece, pieceOn(to), '.'});
             attacks &= attacks - 1;
         }
         rooks &= rooks - 1;
@@ -173,10 +181,10 @@ std::vector<Move> MoveGen::generateMoves(const GameState& state) {
     char qPiece = (state.sideToMove == WHITE) ? 'Q' : 'q';
     while (queens) {
         Square sq = static_cast<Square>(__builtin_ctzll(queens));
-        Bitboard attacks = getQueenAttacks(sq, occupancy) & ~myPieces;
+        Bitboard attacks = getQueenAttacks(sq, occupancy) & targets;
         while (attacks) {
             Square to = static_cast<Square>(__builtin_ctzll(attacks));
-            moves.push_back({sq, to, qPiece, state.board.getPieceAt(to), '.'});
+            moves.push_back({sq, to, qPiece, pieceOn(to), '.'});
             attacks &= attacks - 1;
         }
         queens &= queens - 1;
@@ -187,15 +195,17 @@ std::vector<Move> MoveGen::generateMoves(const GameState& state) {
     char kPiece = (state.sideToMove == WHITE) ? 'K' : 'k';
     if (king) {
         Square sq = static_cast<Square>(__builtin_ctzll(king));
-        Bitboard attacks = getKingAttacks(sq) & ~myPieces;
+        Bitboard attacks = getKingAttacks(sq) & targets;
         while (attacks) {
             Square to = static_cast<Square>(__builtin_ctzll(attacks));
-            moves.push_back({sq, to, kPiece, state.board.getPieceAt(to), '.'});
+            moves.push_back({sq, to, kPiece, pieceOn(to), '.'});
             attacks &= attacks - 1;
         }
 
         Side them = (state.sideToMove == WHITE) ? BLACK : WHITE;
-        if (state.sideToMove == WHITE) {
+        if (CAPTURES_ONLY) {
+            // castling is neither
+        } else if (state.sideToMove == WHITE) {
             if (state.whiteKingSide && !(occupancy & 0x60ULL) && 
                 !const_cast<Board&>(state.board).isSquareAttacked(E1, them) && 
                 !const_cast<Board&>(state.board).isSquareAttacked(F1, them) && 
@@ -226,3 +236,6 @@ std::vector<Move> MoveGen::generateMoves(const GameState& state) {
 
     return moves;
 }
+
+MoveList MoveGen::generateMoves(const GameState& state) { return generate<false>(state); }
+MoveList MoveGen::generateCaptures(const GameState& state) { return generate<true>(state); }

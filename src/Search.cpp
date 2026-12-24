@@ -1,18 +1,22 @@
 #include "Search.h"
 #include "Evaluation.h"
+#include "Magics.h"
 #include "MoveGen.h"
 #include "Game.h"
 #include "utils.h"
 #include "uci.h"
 #include "Zobrist.h"
 #include <algorithm>
+#include <array>
 #include <random>
 #include <chrono>
+#include <cmath>
 #include <functional>
 #include <iostream>
 
 const int INFINITY_SCORE = 1000000;
 const int MATE_SCORE = 99999;
+const int MATE_BOUND = 90000; // anything beyond this is a forced mate, not an evaluation
 
 std::atomic<bool> stopSearch(false);
 int softTimeLimitMs = 0;
@@ -85,21 +89,76 @@ void clearTT() {
 
 // --- MOVE ORDERING ---
 int getPieceValue(char piece) {
-    switch (std::tolower(piece)) {
-        case 'p': return 100; case 'n': return 320; case 'b': return 330;
-        case 'r': return 500; case 'q': return 900; case 'k': return 20000;
+    switch (piece) {
+        case 'P': case 'p': return 100;
+        case 'N': case 'n': return 320;
+        case 'B': case 'b': return 330;
+        case 'R': case 'r': return 500;
+        case 'Q': case 'q': return 900;
+        case 'K': case 'k': return 20000;
         default: return 0;
     }
 }
 
-int scoreMove(const Move& move, const GameState& state, const Move& ttMove, int depth) {
+// Static exchange evaluation: what a capture wins or loses in centipawns if both sides keep taking back
+// on that square with their cheapest piece, and either side may stop. Ignores pins and promotions.
+int exchangeValue(const Board& b, const Move& move) {
+    static const char PIECES[7] = "PNBRQK"; // cheapest first
+    const Bitboard pieces[2][6] = {
+        {b.whitePawns, b.whiteKnights, b.whiteBishops, b.whiteRooks, b.whiteQueens, b.whiteKing},
+        {b.blackPawns, b.blackKnights, b.blackBishops, b.blackRooks, b.blackQueens, b.blackKing}};
+    const Square to = move.to;
+    const Bitboard target = 1ULL << to;
+    const Bitboard notA = ~0x0101010101010101ULL, notH = ~0x8080808080808080ULL;
+    const Bitboard diagonal = b.whiteBishops | b.blackBishops | b.whiteQueens | b.blackQueens;
+    const Bitboard straight = b.whiteRooks | b.blackRooks | b.whiteQueens | b.blackQueens;
+
+    Bitboard occupied = b.getOccupancy().allPieces ^ (1ULL << move.from);
+    if (move.captured == 'e') occupied ^= 1ULL << (move.piece == 'P' ? to - 8 : to + 8);
+
+    // Everything of either color that attacks the square. Sliders are added again below as lines open up
+    Bitboard attackers =
+        ((((target & notA) >> 9) | ((target & notH) >> 7)) & b.whitePawns) |
+        ((((target & notA) << 7) | ((target & notH) << 9)) & b.blackPawns) |
+        (getKnightAttacks(to) & (b.whiteKnights | b.blackKnights)) |
+        (getKingAttacks(to) & (b.whiteKing | b.blackKing));
+
+    int gain[33];
+    int n = 0;
+    gain[0] = move.captured == 'e' ? getPieceValue('P') : getPieceValue(move.captured);
+    int onSquare = getPieceValue(move.piece);       // the piece that can be taken next
+    int side = (move.piece >= 'A' && move.piece <= 'Z') ? 1 : 0; // the other side moves next
+
+    while (n < 32) {
+        Bitboard all = (attackers | (getBishopAttacks(to, occupied) & diagonal) | (getRookAttacks(to, occupied) & straight)) & occupied;
+        int type = 0;
+        while (type < 6 && !(all & pieces[side][type])) type++;
+        if (type == 6) break;
+        if (type == 5) { // a king can't take a defended piece
+            Bitboard others = 0;
+            for (Bitboard p : pieces[side ^ 1]) others |= p;
+            if (all & others) break;
+        }
+        n++;
+        gain[n] = onSquare - gain[n - 1];
+        onSquare = getPieceValue(PIECES[type]);
+        Bitboard from = all & pieces[side][type];
+        occupied ^= from & -from;
+        side ^= 1;
+    }
+    // Work backwards: each side only takes if that's better than stopping
+    for (; n > 0; n--) gain[n - 1] = -std::max(-gain[n - 1], gain[n]);
+    return gain[0];
+}
+
+int scoreMove(const Move& move, const Move& ttMove, int depth) {
     if (move.from == ttMove.from && move.to == ttMove.to && move.promotion == ttMove.promotion) {
         return 1000000; 
     }
     
     int score = 0;
     if (move.captured != '.' && move.captured != 'c' && move.captured != 'e') {
-        score = 100000 + 10 * getPieceValue(move.captured) - getPieceValue(state.board.getPieceAt(move.from)); 
+        score = 100000 + 10 * getPieceValue(move.captured) - getPieceValue(move.piece); 
     } else if (move.captured == 'e') {
         score = 100000 + 10 * 100 - 100; 
     } else {
@@ -126,6 +185,33 @@ bool isKingInCheck(const GameState& state) {
     return state.board.isSquareAttacked(myKingSq, them);
 }
 
+// Hands out moves from best to worst score. Usually only the first few are needed before a cutoff,
+// so it finds the next best one on request instead of sorting them all.
+class MovePicker {
+public:
+    // Equal scores keep the order they were added in
+    void add(const Move& move, int score) {
+        moves[count] = move;
+        keys[count] = score * 256 + (255 - count);
+        count++;
+    }
+    // The next best move, or nullptr when there are none left
+    const Move* next() {
+        if (picked == count) return nullptr;
+        int best = picked;
+        for (int i = picked + 1; i < count; i++) if (keys[i] > keys[best]) best = i;
+        std::swap(moves[picked], moves[best]);
+        std::swap(keys[picked], keys[best]);
+        return &moves[picked++];
+    }
+
+private:
+    Move moves[256];
+    int keys[256];
+    int count = 0;
+    int picked = 0;
+};
+
 // FAIL-SOFT QUIESCENCE SEARCH 
 int quiescenceSearch(GameState& state, int alpha, int beta) {
     searchNodes++;
@@ -140,22 +226,27 @@ int quiescenceSearch(GameState& state, int alpha, int beta) {
         if (alpha < bestScore) alpha = bestScore;
     }
 
-    MoveGen moveGen;
-    auto moves = moveGen.generateMoves(state);
-
-    std::vector<std::pair<Move, int>> scoredMoves;
-    scoredMoves.reserve(moves.size());
-    for (const auto& m : moves) {
-        if (inCheck || m.captured != '.' || m.promotion == 'Q' || m.promotion == 'q') {
-            scoredMoves.push_back({m, scoreMove(m, state, Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'}, 0)});
-        }
-    }
-    std::sort(scoredMoves.begin(), scoredMoves.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    // In check every move counts, otherwise only captures and promotions
+    MovePicker picker;
+    for (const auto& m : inCheck ? MoveGen::generateMoves(state) : MoveGen::generateCaptures(state))
+        picker.add(m, scoreMove(m, Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'}, 0));
 
     int legalMoves = 0;
-    for (const auto& scoredMove : scoredMoves) {
+    const int standPat = bestScore;
+    while (const Move* next = picker.next()) {
+        const Move& m = *next;
+        if (!inCheck && m.promotion == '.') {
+            // Skip captures that can't reach alpha, even with two pawns' worth of positional gains on top
+            if (std::abs(alpha) < MATE_BOUND) {
+                int most = standPat + getPieceValue(m.captured == 'e' ? 'P' : m.captured) + 200;
+                if (most <= alpha) { bestScore = std::max(bestScore, most); continue; }
+            }
+            // Skip captures that lose material. Taking something at least as valuable never does
+            if (m.captured != 'e' && getPieceValue(m.piece) > getPieceValue(m.captured) && exchangeValue(state.board, m) < 0) continue;
+        }
+
         GameState nextState = state;
-        if (makeMove(nextState, scoredMove.first)) {
+        if (makeMove(nextState, m)) {
             legalMoves++;
             int score = -quiescenceSearch(nextState, -beta, -alpha);
             
@@ -177,6 +268,15 @@ static bool hasPieces(const GameState& state) {
     return (state.sideToMove == WHITE) ? (b.whiteKnights | b.whiteBishops | b.whiteRooks | b.whiteQueens)
                                        : (b.blackKnights | b.blackBishops | b.blackRooks | b.blackQueens);
 }
+
+// How many levels less to search a late quiet move: more the later it comes and the deeper the search is
+static const auto lateMoveReductions = [] {
+    std::array<std::array<int, 64>, 64> table{};
+    for (int depth = 1; depth < 64; depth++)
+        for (int moveNumber = 1; moveNumber < 64; moveNumber++)
+            table[depth][moveNumber] = static_cast<int>(0.75 + std::log(depth) * std::log(moveNumber) / 2.25);
+    return table;
+}();
 
 // --- 2. MAIN SEARCH ---
 int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove) {
@@ -219,6 +319,15 @@ int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove)
     
     const bool inCheck = isKingInCheck(state);
 
+    // With a null window the only question is whether this position beats beta, not its exact score
+    const bool isNullWindow = beta - alpha == 1;
+
+    // Reverse futility: so far ahead this close to the end that the opponent can't make up for it
+    if (isNullWindow && depth <= 6 && !inCheck && std::abs(beta) < MATE_BOUND && hasPieces(state)) {
+        int staticEval = Evaluation::evaluate(state);
+        if (staticEval - 80 * depth >= beta) return staticEval;
+    }
+
     // Null move: if even passing is good enough, a real move will be too. That's not true when every
     // move makes things worse (zugzwang), which mostly happens with only king and pawns.
     if (allowNullMove && depth >= 3 && !inCheck && hasPieces(state)) {
@@ -228,57 +337,66 @@ int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove)
         nullState.hash ^= sideKey ^ enPassantKey(state);
         int nullScore = -search(nullState, depth - 3, -beta, -beta + 1, false);
         if (stopSearch) return 0; 
-        if (nullScore >= beta) return nullScore; 
+        // A mate found after passing isn't proven, so don't pass that score on
+        if (nullScore >= beta) return nullScore < MATE_BOUND ? nullScore : beta;
     }
 
-    MoveGen moveGen;
-    auto moves = moveGen.generateMoves(state);
-    
-    std::vector<std::pair<Move, int>> scoredMoves;
-    scoredMoves.reserve(moves.size());
-    for (const auto& m : moves) scoredMoves.push_back({m, scoreMove(m, state, ttBestMove, depth)});
-    std::sort(scoredMoves.begin(), scoredMoves.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    MovePicker picker;
+    for (const auto& m : MoveGen::generateMoves(state)) picker.add(m, scoreMove(m, ttBestMove, depth));
 
     int maxScore = -INFINITY_SCORE;
     int legalMoves = 0;
     int movesSearched = 0; 
     Move currentBestMove = Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'};
     
-    for (const auto& scoredMove : scoredMoves) {
+    while (const Move* next = picker.next()) {
+        const Move& m = *next;
         GameState nextState = state;
-        if (makeMove(nextState, scoredMove.first)) {
+        if (makeMove(nextState, m)) {
             legalMoves++;
             movesSearched++;
             int score;
 
-            bool isQuiet = (scoredMove.first.captured == '.' && scoredMove.first.promotion == '.');
+            bool isQuiet = (m.captured == '.' && m.promotion == '.');
             bool givesCheck = isKingInCheck(nextState);
             int extension = givesCheck ? 1 : 0; 
 
-            if (movesSearched >= 4 && depth >= 3 && isQuiet && !inCheck && !givesCheck) {
-                // search with a NULL WINDOW to avoid false scores
-                score = -search(nextState, depth - 2 + extension, -alpha - 1, -alpha);
-                if (score > alpha && score < beta) {
-                    score = -search(nextState, depth - 1 + extension, -beta, -alpha);
-                }
+            const int fullDepth = depth - 1 + extension;
+
+            if (movesSearched == 1) {
+                score = -search(nextState, fullDepth, -beta, -alpha);
             } else {
-                score = -search(nextState, depth - 1 + extension, -beta, -alpha);
+                // Principal variation search: the first move is probably best, so only ask whether this one
+                // beats it (null window), and look at late quiet moves less deeply
+                int reduction = 0;
+                if (movesSearched >= 4 && depth >= 3 && isQuiet && !inCheck && !givesCheck) {
+                    reduction = lateMoveReductions[std::min(depth, 63)][std::min(movesSearched, 63)];
+                    if (!isNullWindow) reduction--;
+                    reduction = std::clamp(reduction, 1, depth - 2);
+                }
+                score = -search(nextState, fullDepth - reduction, -alpha - 1, -alpha);
+
+                // Better than expected: check at full depth, then get the exact score
+                if (stopSearch) return 0;
+                if (reduction > 0 && score > alpha) score = -search(nextState, fullDepth, -alpha - 1, -alpha);
+                if (stopSearch) return 0;
+                if (score > alpha && score < beta) score = -search(nextState, fullDepth, -beta, -alpha);
             }
             
             if (stopSearch) return 0; 
 
             if (score > maxScore) {
                 maxScore = score;
-                currentBestMove = scoredMove.first; 
+                currentBestMove = m; 
             }
             if (alpha < score) alpha = score;
             if (alpha >= beta) {
                 if (isQuiet && depth >= 0 && depth < 64) {
-                    if (killerMoves[depth][0].from != scoredMove.first.from || killerMoves[depth][0].to != scoredMove.first.to) {
+                    if (killerMoves[depth][0].from != m.from || killerMoves[depth][0].to != m.to) {
                         killerMoves[depth][1] = killerMoves[depth][0]; 
-                        killerMoves[depth][0] = scoredMove.first;      
+                        killerMoves[depth][0] = m;      
                     }
-                    history[scoredMove.first.from][scoredMove.first.to] += (depth * depth);
+                    history[m.from][m.to] += (depth * depth);
                 }
                 break; 
             }
@@ -349,7 +467,7 @@ std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth, int exac
         std::vector<std::pair<Move, int>> scoredMoves;
 
         for (const auto& m : moves) {
-            int score = scoreMove(m, state, Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'}, d);
+            int score = scoreMove(m, Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'}, d);
             for (size_t i = 0; i < finalAnalyzed.size(); i++) {
                 if (finalAnalyzed[i].move.from == m.from && finalAnalyzed[i].move.to == m.to) {
                     score += 1000000 - (i * 1000); 
@@ -376,7 +494,10 @@ std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth, int exac
                 // Until that many moves have a score, every move gets a full window.
                 bool topIsFull = static_cast<int>(bestScores.size()) == exactMoves;
                 int scoreToBeat = topIsFull ? bestScores.back() : -INFINITY_SCORE;
-                int score = -search(nextState, d - 1, -INFINITY_SCORE, -scoreToBeat);
+                int score = scoreToBeat + 1;
+                if (topIsFull) score = -search(nextState, d - 1, -scoreToBeat - 1, -scoreToBeat);
+                if (stopSearch) break;
+                if (score > scoreToBeat) score = -search(nextState, d - 1, -INFINITY_SCORE, -scoreToBeat);
 
                 if (stopSearch) break; 
                 if (score > scoreToBeat) {
