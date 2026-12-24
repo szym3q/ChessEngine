@@ -13,16 +13,18 @@
 #include <cmath>
 #include <functional>
 #include <iostream>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 const int INFINITY_SCORE = 1000000;
-const int MATE_SCORE = 99999;
+const int MATE_SCORE = 99999; // minus the number of moves by either side until mate, so sooner is better
 const int MATE_BOUND = 90000; // anything beyond this is a forced mate, not an evaluation
 
 std::atomic<bool> stopSearch(false);
 int softTimeLimitMs = 0;
-Move killerMoves[64][2];
 uint64_t searchNodes = 0;
-int history[64][64] = {0};
+int searchDepth = 0;
 
 // --- ZOBRIST HASHING & TT ---
 uint64_t pieceKeys[12][64];
@@ -31,9 +33,6 @@ uint64_t castlingKeys[16];
 uint64_t enPassantKeys[8];
 
 // --- TRUE GAME HISTORY (Draw Detection) ---
-uint64_t searchStack[MAX_HISTORY]; 
-int searchPly = 0;
-
 uint64_t gameHistory[MAX_HISTORY];
 int gamePly = 0;
 
@@ -63,28 +62,163 @@ uint64_t generateHash(const GameState& state) {
 
 enum TTFlag { HASH_EXACT, HASH_ALPHA, HASH_BETA };
 
+const Move NO_MOVE = Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'};
+
 struct TTEntry {
-    uint64_t key = 0;
-    int score = 0;
-    int depth = -1;
+    int score;
+    int depth;
     TTFlag flag;
-    Move bestMove = Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'}; 
+    Move bestMove;
 };
 
-const int TT_SIZE = 1048576; 
-TTEntry tt[TT_SIZE];
-
-void clearTT() {
-    for (int i = 0; i < TT_SIZE; i++) tt[i] = TTEntry();
-    
-    // Wipe between games
-    for (int i = 0; i < 64; i++) {
-        killerMoves[i][0] = Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'};
-        killerMoves[i][1] = Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'};
-        for (int j = 0; j < 64; j++) {
-            history[i][j] = 0;
+// The table is shared by all search threads, without locks because those would be far too slow. An entry
+// is packed into one number, stored next to the position's hash mixed with that number. If two threads
+// write to the same slot at once, the halves don't fit together and the slot counts as empty.
+class TranspositionTable {
+public:
+    bool find(uint64_t hash, TTEntry& entry) const {
+        const Slot& slot = slots[hash % SIZE];
+        const uint64_t data = slot.data.load(std::memory_order_relaxed);
+        if ((slot.check.load(std::memory_order_relaxed) ^ data) != hash || data == 0) return false;
+        entry.score = static_cast<int>(data & 0x1FFFFF) - SCORE_OFFSET;
+        entry.depth = data >> 21 & 0xFF;
+        entry.flag = static_cast<TTFlag>(data >> 29 & 3);
+        entry.bestMove = {static_cast<Square>(data >> 31 & 63), static_cast<Square>(data >> 37 & 63),
+                          LETTERS[data >> 43 & 15], LETTERS[data >> 47 & 15], LETTERS[data >> 51 & 15]};
+        return true;
+    }
+    void store(uint64_t hash, const TTEntry& entry) {
+        const Move& m = entry.bestMove;
+        const uint64_t data = static_cast<uint64_t>(entry.score + SCORE_OFFSET) | static_cast<uint64_t>(entry.depth) << 21 |
+            static_cast<uint64_t>(entry.flag) << 29 | static_cast<uint64_t>(m.from) << 31 | static_cast<uint64_t>(m.to) << 37 |
+            code(m.piece) << 43 | code(m.captured) << 47 | code(m.promotion) << 51;
+        Slot& slot = slots[hash % SIZE];
+        slot.check.store(hash ^ data, std::memory_order_relaxed);
+        slot.data.store(data, std::memory_order_relaxed);
+    }
+    void clear() {
+        for (Slot& slot : slots) {
+            slot.check.store(0, std::memory_order_relaxed);
+            slot.data.store(0, std::memory_order_relaxed);
         }
     }
+    int usedPerMille() const {
+        int used = 0;
+        for (int i = 0; i < 1000; i++) used += slots[i].data.load(std::memory_order_relaxed) != 0;
+        return used;
+    }
+
+private:
+    static constexpr int SIZE = 2097152; // 32 MB
+    static constexpr int SCORE_OFFSET = 1 << 20; // more than any score, so what's stored is never negative
+    static constexpr char LETTERS[17] = ".PNBRQKpnbrqkce"; // everything a Move's letters can be
+    static uint64_t code(char letter) {
+        static constexpr auto codes = [] {
+            std::array<uint8_t, 128> table{};
+            for (int i = 0; i < 15; i++) table[static_cast<int>(LETTERS[i])] = i;
+            return table;
+        }();
+        return codes[static_cast<int>(letter)];
+    }
+    struct Slot {
+        std::atomic<uint64_t> check{0};
+        std::atomic<uint64_t> data{0};
+    };
+    Slot slots[SIZE];
+};
+static TranspositionTable tt;
+
+// The search counts the moves to a mate from the start of the search. The table has to count them from the
+// position itself, because the same position can come up at another distance. ply = moves made so far
+static int mateFromHere(int score, int ply) { return score > MATE_BOUND ? score + ply : score < -MATE_BOUND ? score - ply : score; }
+static int mateFromStart(int score, int ply) { return score > MATE_BOUND ? score - ply : score < -MATE_BOUND ? score + ply : score; }
+
+// --- SEARCH THREADS ---
+// Every thread searches the whole position by itself. They end up in different places at different times,
+// and what one stores in the table saves the others work, so together they get deeper.
+
+// Positions some thread is searching right now. Another thread that gets to one of them looks at its other
+// moves first: when it comes back, the answer is probably in the table already.
+class BusyPositions {
+public:
+    static constexpr int MIN_DEPTH = 3; // below this, waiting costs more than doing it twice
+    bool contains(uint64_t hash) const { return slots[hash % SIZE].load(std::memory_order_relaxed) == hash; }
+    void add(uint64_t hash) { slots[hash % SIZE].store(hash, std::memory_order_relaxed); }
+    void remove(uint64_t hash) {
+        std::atomic<uint64_t>& slot = slots[hash % SIZE];
+        if (slot.load(std::memory_order_relaxed) == hash) slot.store(0, std::memory_order_relaxed);
+    }
+
+private:
+    static constexpr int SIZE = 16384;
+    std::atomic<uint64_t> slots[SIZE] = {};
+};
+static BusyPositions busy;
+
+// Marks a position as busy for as long as this object exists, also when the search is stopped halfway
+struct BusyMark {
+    uint64_t hash;
+    bool active;
+    BusyMark(uint64_t hash, bool active) : hash(hash), active(active) { if (active) busy.add(hash); }
+    ~BusyMark() { if (active) busy.remove(hash); }
+    BusyMark(const BusyMark&) = delete;
+    BusyMark& operator=(const BusyMark&) = delete;
+};
+
+// What one thread knows by itself
+class Worker {
+public:
+    std::atomic<uint64_t> nodes{0}; // written by this thread only, but others may look
+    std::atomic<bool> giveUp{false}; // set by others: this depth isn't needed anymore
+    int depth = 0; // what it's searching now
+
+    void forget();       // for a new game
+    void startSearch();
+    // Searches every root move to one depth. previous is the result of the last depth, for move ordering.
+    // Returns nothing if it was stopped before it was done.
+    std::vector<AnalyzedMove> searchRoot(const GameState& state, int depth, int exactMoves, const std::vector<AnalyzedMove>& previous);
+
+private:
+    Move killerMoves[64][2]; // quiet moves that caused a cutoff, by remaining depth
+    int history[64][64];     // how often a quiet move caused a cutoff [from][to]
+    uint64_t searchStack[MAX_HISTORY]; // positions on the way to the current one, starting with the game's
+    int searchPly = 0;
+
+    bool stopped() const { return stopSearch.load(std::memory_order_relaxed) || giveUp.load(std::memory_order_relaxed); }
+    void countNode() { nodes.store(nodes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
+    int scoreMove(const Move& move, const Move& ttMove, int depth) const;
+    int quiescenceSearch(GameState& state, int alpha, int beta, int ply);
+    int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove = true);
+};
+
+static std::vector<std::unique_ptr<Worker>> workers;
+
+void setThreads(int count) {
+    workers.resize(std::clamp(count, 1, MAX_THREADS));
+    for (auto& worker : workers)
+        if (!worker) {
+            worker = std::make_unique<Worker>();
+            worker->forget();
+        }
+}
+
+void Worker::forget() {
+    for (auto& pair : killerMoves) pair[0] = pair[1] = NO_MOVE;
+    for (auto& row : history) for (int& value : row) value = 0;
+}
+
+void Worker::startSearch() {
+    nodes = 0;
+    depth = 0;
+    // What worked in earlier searches still helps, but newer results should count more
+    for (auto& row : history) for (int& value : row) value /= 2;
+    searchPly = gamePly;
+    for (int i = 0; i < gamePly; i++) searchStack[i] = gameHistory[i];
+}
+
+void clearTT() {
+    tt.clear();
+    for (auto& worker : workers) worker->forget();
 }
 
 // --- MOVE ORDERING ---
@@ -151,7 +285,7 @@ int exchangeValue(const Board& b, const Move& move) {
     return gain[0];
 }
 
-int scoreMove(const Move& move, const Move& ttMove, int depth) {
+int Worker::scoreMove(const Move& move, const Move& ttMove, int depth) const {
     if (move.from == ttMove.from && move.to == ttMove.to && move.promotion == ttMove.promotion) {
         return 1000000; 
     }
@@ -213,9 +347,9 @@ private:
 };
 
 // FAIL-SOFT QUIESCENCE SEARCH 
-int quiescenceSearch(GameState& state, int alpha, int beta) {
-    searchNodes++;
-    if (stopSearch) return 0;
+int Worker::quiescenceSearch(GameState& state, int alpha, int beta, int ply) {
+    countNode();
+    if (stopped()) return 0;
 
     bool inCheck = isKingInCheck(state);
     int bestScore = -INFINITY_SCORE; // Track true score 
@@ -229,7 +363,7 @@ int quiescenceSearch(GameState& state, int alpha, int beta) {
     // In check every move counts, otherwise only captures and promotions
     MovePicker picker;
     for (const auto& m : inCheck ? MoveGen::generateMoves(state) : MoveGen::generateCaptures(state))
-        picker.add(m, scoreMove(m, Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'}, 0));
+        picker.add(m, scoreMove(m, NO_MOVE, 0));
 
     int legalMoves = 0;
     const int standPat = bestScore;
@@ -248,9 +382,9 @@ int quiescenceSearch(GameState& state, int alpha, int beta) {
         GameState nextState = state;
         if (makeMove(nextState, m)) {
             legalMoves++;
-            int score = -quiescenceSearch(nextState, -beta, -alpha);
+            int score = -quiescenceSearch(nextState, -beta, -alpha, ply + 1);
             
-            if (stopSearch) return 0; 
+            if (stopped()) return 0; 
             
             if (score > bestScore) bestScore = score;
             if (score > alpha) alpha = score;
@@ -258,7 +392,7 @@ int quiescenceSearch(GameState& state, int alpha, int beta) {
         }
     }
     
-    if (inCheck && legalMoves == 0) return -MATE_SCORE;
+    if (inCheck && legalMoves == 0) return -MATE_SCORE + ply;
     return bestScore;
 }
 
@@ -279,13 +413,14 @@ static const auto lateMoveReductions = [] {
 }();
 
 // --- 2. MAIN SEARCH ---
-int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove) {
-    searchNodes++;
-    if (stopSearch) return 0;
+int Worker::search(GameState& state, int depth, int alpha, int beta, bool allowNullMove) {
+    countNode();
+    if (stopped()) return 0;
 
     if (searchPly >= MAX_HISTORY) return Evaluation::evaluate(state); // no room left to track positions
 
     int alphaOrig = alpha;
+    const int ply = searchPly - gamePly + 1; // moves made since the start of the search
     uint64_t hash = state.hash;
 
     int repCount = 0;
@@ -297,17 +432,25 @@ int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove)
         }
     }
 
-    struct PlyTracker {
-        PlyTracker(uint64_t h) { searchStack[searchPly++] = h; }
-        ~PlyTracker() { searchPly--; }
-    } tracker(hash);
+    // 50-move rule, unless this move is checkmate. If the game went on past it anyway, it no longer matters
+    if (state.halfmoveClock >= 100 && state.halfmoveClock - ply < 100 && !(isKingInCheck(state) && checkGameOver(state))) return 0;
 
-    TTEntry& tte = tt[hash % TT_SIZE];
-    Move ttBestMove = Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'};
+    struct PlyTracker {
+        Worker& worker;
+        PlyTracker(Worker& w, uint64_t h) : worker(w) { worker.searchStack[worker.searchPly++] = h; }
+        ~PlyTracker() { worker.searchPly--; }
+    } tracker(*this, hash);
+
+    TTEntry tte;
+    Move ttBestMove = NO_MOVE;
     
-    if (tte.key == hash) {
+    if (tt.find(hash, tte)) {
         ttBestMove = tte.bestMove; 
-        if (tte.depth >= depth) {
+        tte.score = mateFromStart(tte.score, ply);
+        // The table knows nothing about the game so far. Right after our own move, look at the replies
+        // instead of trusting it, or the opponent could repeat a position for the third time unnoticed.
+        // The same goes for the 50-move rule when it gets close
+        if (tte.depth >= depth && ply > 1 && state.halfmoveClock < 90) {
             if (tte.flag == HASH_EXACT) return tte.score;
             // Return true tte.score instead (flattening to alpha/beta was giving some bad results)
             if (tte.flag == HASH_ALPHA && tte.score <= alpha) return tte.score;
@@ -315,7 +458,7 @@ int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove)
         }
     }
 
-    if (depth <= 0) return quiescenceSearch(state, alpha, beta);
+    if (depth <= 0) return quiescenceSearch(state, alpha, beta, ply);
     
     const bool inCheck = isKingInCheck(state);
 
@@ -336,7 +479,7 @@ int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove)
         nullState.enPassantSquare = -1; 
         nullState.hash ^= sideKey ^ enPassantKey(state);
         int nullScore = -search(nullState, depth - 3, -beta, -beta + 1, false);
-        if (stopSearch) return 0; 
+        if (stopped()) return 0; 
         // A mate found after passing isn't proven, so don't pass that score on
         if (nullScore >= beta) return nullScore < MATE_BOUND ? nullScore : beta;
     }
@@ -346,15 +489,29 @@ int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove)
 
     int maxScore = -INFINITY_SCORE;
     int legalMoves = 0;
-    int movesSearched = 0; 
-    Move currentBestMove = Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'};
+    int movesSearched = 0; // place of the current move in the order, starting with 1
+    Move currentBestMove = NO_MOVE;
     
-    while (const Move* next = picker.next()) {
-        const Move& m = *next;
+    // Moves put off because another thread is searching them, with their place in the order
+    const bool canPutOff = workers.size() > 1 && depth >= BusyPositions::MIN_DEPTH;
+    struct PutOff { Move move; int number; } putOff[256];
+    int putOffCount = 0, putOffDone = 0;
+
+    while (true) {
+        const Move* next = picker.next();
+        const bool isSecondTry = !next;
+        if (isSecondTry && putOffDone == putOffCount) break;
+        const Move m = isSecondTry ? putOff[putOffDone].move : *next;
+
         GameState nextState = state;
         if (makeMove(nextState, m)) {
-            legalMoves++;
-            movesSearched++;
+            if (isSecondTry) movesSearched = putOff[putOffDone++].number;
+            else movesSearched = ++legalMoves;
+            if (canPutOff && !isSecondTry && movesSearched > 1 && busy.contains(nextState.hash)) {
+                putOff[putOffCount++] = {m, movesSearched};
+                continue;
+            }
+            const BusyMark mark(nextState.hash, canPutOff);
             int score;
 
             bool isQuiet = (m.captured == '.' && m.promotion == '.');
@@ -377,13 +534,13 @@ int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove)
                 score = -search(nextState, fullDepth - reduction, -alpha - 1, -alpha);
 
                 // Better than expected: check at full depth, then get the exact score
-                if (stopSearch) return 0;
+                if (stopped()) return 0;
                 if (reduction > 0 && score > alpha) score = -search(nextState, fullDepth, -alpha - 1, -alpha);
-                if (stopSearch) return 0;
+                if (stopped()) return 0;
                 if (score > alpha && score < beta) score = -search(nextState, fullDepth, -beta, -alpha);
             }
             
-            if (stopSearch) return 0; 
+            if (stopped()) return 0; 
 
             if (score > maxScore) {
                 maxScore = score;
@@ -403,18 +560,18 @@ int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove)
         }
     }
     
-    if (stopSearch) return 0; 
+    if (stopped()) return 0; 
 
-    if (legalMoves == 0) return inCheck ? -MATE_SCORE - depth : 0;
+    if (legalMoves == 0) return inCheck ? -MATE_SCORE + ply : 0;
 
-    tte.key = hash;
     tte.depth = depth;
-    tte.score = maxScore;
+    tte.score = mateFromHere(maxScore, ply);
     tte.bestMove = currentBestMove; 
     
     if (maxScore <= alphaOrig) tte.flag = HASH_ALPHA;
     else if (maxScore >= beta) tte.flag = HASH_BETA;
     else tte.flag = HASH_EXACT;
+    tt.store(hash, tte);
 
     return maxScore;
 }
@@ -436,116 +593,149 @@ std::vector<Move> getLine(GameState state, const Move& first, int maxLength) {
     std::vector<Move> line = {first};
     makeMove(state, first);
     while (static_cast<int>(line.size()) < maxLength) {
-        uint64_t h = state.hash;
-        const TTEntry& tte = tt[h % TT_SIZE];
+        TTEntry tte;
         // Only exact entries hold a real best move, the others are just cutoffs
-        if (tte.key != h || tte.flag != HASH_EXACT || tte.bestMove.from == static_cast<Square>(-1)) break;
+        if (!tt.find(state.hash, tte) || tte.flag != HASH_EXACT) break;
         line.push_back(tte.bestMove);
         makeMove(state, tte.bestMove);
     }
     return line;
 }
 
-std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth, int exactMoves) {
-    exactMoves = std::max(1, exactMoves);
-    std::vector<AnalyzedMove> finalAnalyzed;
-    auto startTime = std::chrono::high_resolution_clock::now(); 
-    searchNodes = 0;
-    int lastScore = 0; 
-
-    // What worked in earlier searches still helps, but newer results should count more
-    for (auto& row : history) for (int& value : row) value /= 2;
-    
-    searchPly = gamePly;
-    for (int i = 0; i < gamePly; i++) searchStack[i] = gameHistory[i];
-
-    for (int d = 1; d <= targetDepth; d++) {
-        if (stopSearch) break;
-        
-        MoveGen moveGen;
-        auto moves = moveGen.generateMoves(state);
-        std::vector<std::pair<Move, int>> scoredMoves;
-
-        for (const auto& m : moves) {
-            int score = scoreMove(m, Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'}, d);
-            for (size_t i = 0; i < finalAnalyzed.size(); i++) {
-                if (finalAnalyzed[i].move.from == m.from && finalAnalyzed[i].move.to == m.to) {
-                    score += 1000000 - (i * 1000); 
-                    break;
-                }
-            }
-            scoredMoves.push_back({m, score});
-        }
-        // stable sort ensures to not scramble ties
-        std::stable_sort(scoredMoves.begin(), scoredMoves.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
-
-        std::vector<AnalyzedMove> currentDepthAnalyzed;
-        std::vector<int> bestScores; // the best exactMoves scores at this depth, highest first
-
-        for (const auto& scoredMove : scoredMoves) {
-            if (stopSearch) break;
-            
-            GameState nextState = state;
-            if (makeMove(nextState, scoredMove.first)) {
-                char piece = const_cast<Board&>(state.board).getPieceAt(scoredMove.first.from);
-                std::string notation = toAlgebraic(scoredMove.first, piece);
-                
-                // A move that can't get into the top exactMoves only has to be proven worse than them.
-                // Until that many moves have a score, every move gets a full window.
-                bool topIsFull = static_cast<int>(bestScores.size()) == exactMoves;
-                int scoreToBeat = topIsFull ? bestScores.back() : -INFINITY_SCORE;
-                int score = scoreToBeat + 1;
-                if (topIsFull) score = -search(nextState, d - 1, -scoreToBeat - 1, -scoreToBeat);
-                if (stopSearch) break;
-                if (score > scoreToBeat) score = -search(nextState, d - 1, -INFINITY_SCORE, -scoreToBeat);
-
-                if (stopSearch) break; 
-                if (score > scoreToBeat) {
-                    if (topIsFull) bestScores.pop_back();
-                    bestScores.insert(std::upper_bound(bestScores.begin(), bestScores.end(), score, std::greater<int>()), score);
-                }
-                currentDepthAnalyzed.push_back({scoredMove.first, score, notation});
+std::vector<AnalyzedMove> Worker::searchRoot(const GameState& state, int depth, int exactMoves, const std::vector<AnalyzedMove>& previous) {
+    std::vector<std::pair<Move, int>> scoredMoves;
+    for (const auto& m : MoveGen::generateMoves(state)) {
+        int score = scoreMove(m, NO_MOVE, depth);
+        for (size_t i = 0; i < previous.size(); i++) {
+            if (previous[i].move.from == m.from && previous[i].move.to == m.to) {
+                score += 1000000 - (i * 1000); 
+                break;
             }
         }
+        scoredMoves.push_back({m, score});
+    }
+    // stable sort ensures to not scramble ties
+    std::stable_sort(scoredMoves.begin(), scoredMoves.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+
+    std::vector<AnalyzedMove> analyzed;
+    std::vector<int> bestScores; // the best exactMoves scores at this depth, highest first
+
+    const bool canPutOff = workers.size() > 1 && depth > BusyPositions::MIN_DEPTH;
+    const size_t moveCount = scoredMoves.size(); // moves that are put off are added again after these
+    for (size_t i = 0; i < scoredMoves.size(); i++) {
+        if (stopped()) return {};
+        const auto scoredMove = scoredMoves[i];
         
-        if (stopSearch) break;
-
-        // Stable, so an exact score stays ahead of an equal upper limit found after it
-        std::stable_sort(currentDepthAnalyzed.begin(), currentDepthAnalyzed.end(), [](const AnalyzedMove& a, const AnalyzedMove& b) {
-            return a.score > b.score;
-        });
-
-        if (!currentDepthAnalyzed.empty()) {
-            bool bestMoveChanged = !finalAnalyzed.empty() &&
-                moveToStr(finalAnalyzed[0].move) != moveToStr(currentDepthAnalyzed[0].move);
-            finalAnalyzed = currentDepthAnalyzed;
-            lastScore = finalAnalyzed[0].score; 
-            
-            std::string pvLine = "";
-            for (size_t i = 0; i < finalAnalyzed.size() && i < 3 && static_cast<int>(i) < exactMoves; i++)
-                finalAnalyzed[i].line = getLine(state, finalAnalyzed[i].move, d);
-            for (const auto& m : finalAnalyzed[0].line) pvLine += moveToStr(m) + " ";
-
-            int hashUsed = 0;
-            for (int i = 0; i < 1000; i++) { if (tt[i].key != 0) hashUsed++; }
-
-            auto currentTime = std::chrono::high_resolution_clock::now();
-            int timeMs = std::chrono::duration_cast<std::chrono::milliseconds>(currentTime - startTime).count();
-            if (timeMs == 0) timeMs = 1; 
-            uint64_t nps = (timeMs > 0) ? (searchNodes * 1000) / timeMs : 0;
-            
-            std::cout << "info depth " << d << " score cp " << lastScore << " time " << timeMs 
-                      << " nodes " << searchNodes << " nps " << nps << " hashfull " << hashUsed
-                      << " pv " << pvLine << std::endl;
-
-            if (softTimeLimitMs > 0) {
-                // Nothing left to think about: a forced move or a mate already found
-                if (finalAnalyzed.size() == 1 || lastScore >= MATE_SCORE) break;
-                // A new favourite move means the position is tricky, so allow extra time
-                if (timeMs >= (bestMoveChanged ? softTimeLimitMs * 2 : softTimeLimitMs)) break;
+        GameState nextState = state;
+        if (makeMove(nextState, scoredMove.first)) {
+            if (canPutOff && i < moveCount && !analyzed.empty() && busy.contains(nextState.hash)) {
+                scoredMoves.push_back(scoredMove);
+                continue;
             }
+            const BusyMark mark(nextState.hash, canPutOff);
+            // A move that can't get into the top exactMoves only has to be proven worse than them.
+            // Until that many moves have a score, every move gets a full window.
+            bool topIsFull = static_cast<int>(bestScores.size()) == exactMoves;
+            int scoreToBeat = topIsFull ? bestScores.back() : -INFINITY_SCORE;
+            int score = scoreToBeat + 1;
+            if (topIsFull) score = -search(nextState, depth - 1, -scoreToBeat - 1, -scoreToBeat);
+            if (stopped()) return {};
+            if (score > scoreToBeat) score = -search(nextState, depth - 1, -INFINITY_SCORE, -scoreToBeat);
+
+            if (stopped()) return {};
+            if (score > scoreToBeat) {
+                if (topIsFull) bestScores.pop_back();
+                bestScores.insert(std::upper_bound(bestScores.begin(), bestScores.end(), score, std::greater<int>()), score);
+            }
+            analyzed.push_back({scoredMove.first, score, toAlgebraic(scoredMove.first, scoredMove.first.piece)});
         }
     }
-    
-    return finalAnalyzed;
+
+    // Stable, so an exact score stays ahead of an equal upper limit found after it
+    std::stable_sort(analyzed.begin(), analyzed.end(), [](const AnalyzedMove& a, const AnalyzedMove& b) {
+        return a.score > b.score;
+    });
+    return analyzed;
+}
+
+static uint64_t totalNodes() {
+    uint64_t total = 0;
+    for (const auto& worker : workers) total += worker->nodes.load(std::memory_order_relaxed);
+    return total;
+}
+
+std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth, int exactMoves) {
+    exactMoves = std::max(1, exactMoves);
+    auto startTime = std::chrono::high_resolution_clock::now(); 
+
+    if (workers.empty()) setThreads(1);
+    for (auto& worker : workers) worker->startSearch();
+
+    // Shared by the threads, so only touched while holding the lock
+    std::mutex lock;
+    std::vector<AnalyzedMove> best; // from the deepest search that's done
+    int bestDepth = 0;
+    bool finished = checkGameOver(state) != 0;
+
+    // A thread finished a depth first: this is the new result
+    auto publish = [&](std::vector<AnalyzedMove>&& result, int depth) {
+        bool bestMoveChanged = !best.empty() && moveToStr(best[0].move) != moveToStr(result[0].move);
+        best = std::move(result);
+        bestDepth = depth;
+        const int score = best[0].score; 
+        
+        std::string pvLine = "";
+        for (size_t i = 0; i < best.size() && i < 3 && static_cast<int>(i) < exactMoves; i++)
+            best[i].line = getLine(state, best[i].move, depth);
+        for (const auto& m : best[0].line) pvLine += moveToStr(m) + " ";
+
+        auto currentTime = std::chrono::high_resolution_clock::now();
+        int timeMs = std::chrono::duration_cast<std::chrono::milliseconds>(currentTime - startTime).count();
+        if (timeMs == 0) timeMs = 1; 
+        const uint64_t nodes = totalNodes();
+        
+        std::cout << "info depth " << depth << " score cp " << score << " time " << timeMs 
+                  << " nodes " << nodes << " nps " << nodes * 1000 / timeMs << " hashfull " << tt.usedPerMille()
+                  << " pv " << pvLine << std::endl;
+
+        finished = depth >= targetDepth;
+        if (softTimeLimitMs > 0) {
+            // Nothing left to think about: a forced move or a mate already found
+            if (best.size() == 1 || score > MATE_BOUND) finished = true;
+            // A new favourite move means the position is tricky, so allow extra time
+            if (timeMs >= (bestMoveChanged ? softTimeLimitMs * 2 : softTimeLimitMs)) finished = true;
+        }
+        // Whoever is still on this depth or a lower one can move on
+        for (auto& worker : workers)
+            if (finished || worker->depth <= depth) worker->giveUp = true;
+    };
+
+    auto work = [&](Worker& worker) {
+        std::unique_lock<std::mutex> holding(lock);
+        while (!finished && !stopSearch) {
+            // Take the next depth that isn't done, or the one after it if half the threads are already on it
+            int onNext = 0;
+            for (const auto& other : workers) onNext += other->depth == bestDepth + 1;
+            const bool crowded = onNext > 0 && onNext * 2 >= static_cast<int>(workers.size());
+            const int depth = std::min(bestDepth + (crowded ? 2 : 1), targetDepth);
+            worker.depth = depth;
+            worker.giveUp = false;
+            const auto previous = best;
+
+            holding.unlock();
+            auto result = worker.searchRoot(state, depth, exactMoves, previous);
+            holding.lock();
+
+            worker.depth = 0;
+            if (!result.empty() && depth > bestDepth && !finished) publish(std::move(result), depth);
+        }
+    };
+    std::vector<std::thread> helpers;
+    for (size_t i = 1; i < workers.size(); i++) helpers.emplace_back(work, std::ref(*workers[i]));
+    work(*workers[0]);
+    for (auto& helper : helpers) helper.join();
+
+    searchNodes = totalNodes();
+    searchDepth = bestDepth;
+    return best;
 }

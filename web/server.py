@@ -10,12 +10,14 @@ so the server keeps no game state and many people can play at once.
 import argparse
 import json
 import math
+import os
 import queue
 import random
 import re
 import select
 import socket
 import subprocess
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -36,6 +38,11 @@ LEVELS = {
     "max": {"go": "go movetime 2500", "spread": 0},
 }
 
+
+# Full power uses most of the processor, shared by the games that are thinking at that moment.
+MAX_THREADS = max(1, (os.cpu_count() or 1) * 2 // 3)
+full_power_games = 0
+full_power_lock = threading.Lock()
 
 MAX_CLOCK_MS = 3 * 60 * 60 * 1000
 MAX_INCREMENT_MS = 60 * 1000
@@ -150,6 +157,20 @@ def choose(ranked, spread):
 
 
 def bot_move(engine, moves, level, clock, client):
+    global full_power_games
+    if level != "max":
+        return search(engine, moves, level, clock, client, threads=1)
+    with full_power_lock:
+        full_power_games += 1
+        threads = max(1, MAX_THREADS // full_power_games)
+    try:
+        return search(engine, moves, level, clock, client, threads)
+    finally:
+        with full_power_lock:
+            full_power_games -= 1
+
+
+def search(engine, moves, level, clock, client, threads):
     settings = LEVELS[level]
     go, timeout = settings["go"], 15
     if clock and level == "max":
@@ -159,7 +180,12 @@ def bot_move(engine, moves, level, clock, client):
     # Easier levels pick from all moves, so every score has to be exact. That's slower,
     # so the others only ask for the lines shown.
     exact = ALL_MOVES if settings["spread"] else SHOWN_LINES
-    commands = [f"setoption name MultiPV value {exact}", position(moves), go]
+    commands = [
+        f"setoption name MultiPV value {exact}",
+        f"setoption name Threads value {threads}",
+        position(moves),
+        go,
+    ]
     lines = engine.ask(commands, "bestmove", timeout, client)
     ranked, best_lines, info = [], [], {}
     for line in lines:

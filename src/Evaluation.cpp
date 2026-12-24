@@ -5,7 +5,8 @@
 #include "Magics.h"
 #include "MoveGen.h"
 #include <cstdint>
-#include <algorithm> // For std::min
+#include <algorithm>
+#include <cstdlib>
 #include <type_traits>
 
 // --- BITBOARD CONSTANTS ---
@@ -22,6 +23,11 @@ static Bitboard squaresAhead(Bitboard b, bool isWhite) {
     if (isWhite) { b <<= 8; b |= b << 8; b |= b << 16; b |= b << 32; }
     else         { b >>= 8; b |= b >> 8; b |= b >> 16; b |= b >> 32; }
     return b;
+}
+
+// How many king moves apart two squares are
+static int steps(int a, int b) {
+    return std::max(std::abs(a % 8 - b % 8), std::abs(a / 8 - b / 8));
 }
 
 // The king, the squares around it and one more rank ahead: where attackers are dangerous
@@ -42,6 +48,32 @@ static constexpr PieceTable PIECES = [] {
     return table;
 }();
 
+bool Evaluation::hasLoneKing(const Board& board) {
+    const Occupancy all = board.getOccupancy();
+    return all.whitePieces == board.whiteKing || all.blackPieces == board.blackKing;
+}
+
+// How far along the winning side is in mating a lone king: that only works at the edge of the board, with
+// both kings close together, and is often too far away for the search to see.
+// Returns -1 if the winning side doesn't have the pieces to force mate.
+static int matingProgress(const Bitboard (&winner)[6], int loneKing) {
+    const Bitboard LIGHT_SQUARES = 0x55AA55AA55AA55AAULL;
+    const bool lightBishop = winner[2] & LIGHT_SQUARES, darkBishop = winner[2] & ~LIGHT_SQUARES;
+    const bool strongPieces = winner[3] | winner[4];
+    if (!strongPieces && !(lightBishop && darkBishop) && !((lightBishop || darkBishop) && winner[1])) return -1;
+
+    const int file = loneKing % 8, rank = loneKing / 8, king = __builtin_ctzll(winner[5]);
+    const int fromCenter = std::max(3 - file, file - 4) + std::max(3 - rank, rank - 4); // 0 to 6
+    const int together = 14 - std::abs(file - king % 8) - std::abs(rank - king / 8);     // 0 to 12
+    int progress = 10 * fromCenter + 4 * together;
+    if (!strongPieces && !(lightBishop && darkBishop)) {
+        // Bishop and knight can only mate in a corner of the bishop's color: a8 and h1 are light, a1 and h8 dark
+        const int toCorner = lightBishop ? std::min(file + 7 - rank, 7 - file + rank) : std::min(file + rank, 14 - file - rank);
+        progress += 20 * (7 - toCorner);
+    }
+    return progress;
+}
+
 int Evaluation::evaluate(const GameState& state) {
     const Board& board = state.board;
     constexpr const EvalWeights& W = WEIGHTS;
@@ -49,6 +81,18 @@ int Evaluation::evaluate(const GameState& state) {
     const Bitboard white[6] = {board.whitePawns, board.whiteKnights, board.whiteBishops, board.whiteRooks, board.whiteQueens, board.whiteKing};
     const Bitboard black[6] = {board.blackPawns, board.blackKnights, board.blackBishops, board.blackRooks, board.blackQueens, board.blackKing};
     const Occupancy occupancy = board.getOccupancy();
+
+    // A LONE KING and no pawns: a draw without the pieces to force mate. Otherwise only getting closer to mate
+    // counts, because the usual bonuses for good squares would just distract from it
+    if (hasLoneKing(board) && !(white[0] | black[0])) {
+        const bool whiteWins = occupancy.blackPieces == black[5];
+        const auto& winner = whiteWins ? white : black;
+        const int progress = matingProgress(winner, __builtin_ctzll(whiteWins ? black[5] : white[5]));
+        if (progress < 0) return 0;
+        int score = progress;
+        for (int type = 1; type < 5; type++) score += W.pieceValue[EG][type] * __builtin_popcountll(winner[type]);
+        return whiteWins == (state.sideToMove == WHITE) ? score : -score;
+    }
 
     int mgScore = 0;
     int egScore = 0;
@@ -68,11 +112,15 @@ int Evaluation::evaluate(const GameState& state) {
 
     // Adds everything about one side's pieces, or subtracts it for Black. The color is part of the type
     // (true_type or false_type), so the compiler makes a separate fast version for each
-    auto evaluatePieces = [&](const Bitboard (&own)[6], const Bitboard (&enemy)[6], Bitboard ownPieces, Attacks& attacks, auto isWhite) {
+    auto evaluatePieces = [&](const Bitboard (&own)[6], const Bitboard (&enemy)[6], Bitboard ownPieces, Bitboard enemyPieces, Attacks& attacks, auto isWhite) {
         int mg = 0, eg = 0;
         auto add = [&](const int (&weight)[2], int times) {
             mg += weight[MG] * times;
             eg += weight[EG] * times;
+        };
+        auto addFrom = [&](const auto& weights, int index) {
+            mg += weights[MG][index];
+            eg += weights[EG][index];
         };
 
         // MATERIAL AND POSITION
@@ -93,12 +141,34 @@ int Evaluation::evaluate(const GameState& state) {
         add(W.isolatedPawn, __builtin_popcountll(pawns & ~neighbourFiles));
 
         // Passed pawns: no enemy pawn ahead on the same or a neighbouring file
-        const Bitboard enemyPath = withSides(squaresAhead(enemy[0], !isWhite));
-        for (Bitboard passed = pawns & ~enemyPath; passed; passed &= passed - 1) {
-            const int rank = __builtin_ctzll(passed) / 8;
-            const int advanced = isWhite ? rank : 7 - rank;
-            mg += W.passedPawn[MG][advanced];
-            eg += W.passedPawn[EG][advanced];
+        const Bitboard enemyPath = squaresAhead(enemy[0], !isWhite);
+        const Bitboard enemyReach = ((enemyPath & ~FILE_A) >> 1) | ((enemyPath & ~FILE_H) << 1); // what enemy pawns could ever attack
+        const int ownKing = __builtin_ctzll(own[5]), enemyKing = __builtin_ctzll(enemy[5]);
+        for (Bitboard passed = pawns & ~(enemyPath | enemyReach); passed; passed &= passed - 1) {
+            const int sq = __builtin_ctzll(passed), front = isWhite ? sq + 8 : sq - 8;
+            const int advanced = isWhite ? sq / 8 : 7 - sq / 8;
+            addFrom(W.passedPawn, advanced);
+            if (enemyPieces >> front & 1) add(W.blockedPassedPawn, 1);
+            if (advanced >= 3) {
+                add(W.passedOwnKing, steps(ownKing, front) * (advanced - 2));
+                add(W.passedEnemyKing, steps(enemyKing, front) * (advanced - 2));
+            }
+        }
+
+        // Connected pawns
+        attacks.by[0] = isWhite ? ((pawns & ~FILE_A) << 7) | ((pawns & ~FILE_H) << 9)
+                                : ((pawns & ~FILE_A) >> 9) | ((pawns & ~FILE_H) >> 7);
+        const Bitboard beside = ((pawns & ~FILE_A) >> 1) | ((pawns & ~FILE_H) << 1);
+        for (Bitboard connected = pawns & (attacks.by[0] | beside); connected; connected &= connected - 1) {
+            const int rank = __builtin_ctzll(connected) / 8;
+            addFrom(W.connectedPawn, isWhite ? rank : 7 - rank);
+        }
+
+        if (__builtin_popcountll(own[2]) >= 2) add(W.bishopPair, 1);
+        const Bitboard outposts = attacks.by[0] & ~enemyReach & (isWhite ? 0x0000FFFFFF000000ULL : 0x000000FFFFFF0000ULL);
+        for (int type : {1, 2}) {
+            mg += W.outpost[MG][type - 1] * __builtin_popcountll(own[type] & outposts);
+            eg += W.outpost[EG][type - 1] * __builtin_popcountll(own[type] & outposts);
         }
 
         // MOBILITY, and which squares are attacked on the way
@@ -126,16 +196,32 @@ int Evaluation::evaluate(const GameState& state) {
             const Square sq = static_cast<Square>(__builtin_ctzll(b));
             attack(4, getBishopAttacks(sq, occupancy.allPieces) | getRookAttacks(sq, occupancy.allPieces));
         }
-        attacks.by[0] = isWhite ? ((pawns & ~FILE_A) << 7) | ((pawns & ~FILE_H) << 9)
-                                : ((pawns & ~FILE_A) >> 9) | ((pawns & ~FILE_H) >> 7);
         attacks.by[5] = getKingAttacks(static_cast<Square>(__builtin_ctzll(own[5])));
         for (Bitboard squares : attacks.by) attacks.all |= squares;
 
         mgScore += isWhite ? mg : -mg;
         egScore += isWhite ? eg : -eg;
     };
-    evaluatePieces(white, black, occupancy.whitePieces, whiteAttacks, std::true_type{});
-    evaluatePieces(black, white, occupancy.blackPieces, blackAttacks, std::false_type{});
+    evaluatePieces(white, black, occupancy.whitePieces, occupancy.blackPieces, whiteAttacks, std::true_type{});
+    evaluatePieces(black, white, occupancy.blackPieces, occupancy.whitePieces, blackAttacks, std::false_type{});
+
+    // THREATS by one side
+    auto evaluateThreats = [&](const Bitboard (&enemy)[6], Bitboard enemyPieces, const Attacks& ownAttacks, const Attacks& enemyAttacks, int sign) {
+        auto add = [&](int index, Bitboard targets) {
+            mgScore += sign * W.threat[MG][index] * __builtin_popcountll(targets);
+            egScore += sign * W.threat[EG][index] * __builtin_popcountll(targets);
+        };
+        add(0, ownAttacks.by[0] & (enemy[1] | enemy[2] | enemy[3] | enemy[4]));
+        add(1, (ownAttacks.by[1] | ownAttacks.by[2]) & (enemy[3] | enemy[4]));
+        add(2, ownAttacks.by[3] & enemy[4]);
+        add(3, ownAttacks.all & ~enemyAttacks.all & enemyPieces & ~enemy[5]);
+    };
+    evaluateThreats(black, occupancy.blackPieces, whiteAttacks, blackAttacks, 1);
+    evaluateThreats(white, occupancy.whitePieces, blackAttacks, whiteAttacks, -1);
+
+    const int mover = state.sideToMove == WHITE ? 1 : -1;
+    mgScore += mover * W.toMove[MG];
+    egScore += mover * W.toMove[EG];
 
     // KING SAFETY of one side
     auto evaluateKing = [&](const Bitboard (&own)[6], const Bitboard (&enemy)[6], Bitboard enemyPieces,
@@ -184,5 +270,5 @@ int Evaluation::evaluate(const GameState& state) {
     // TAPERED EVALUATION - blend two scores based on continuous game phase
     const int totalScore = (mgScore * phase + egScore * (24 - phase)) / 24;
 
-    return (state.sideToMove == WHITE) ? totalScore : -totalScore;
+    return mover * totalScore;
 }

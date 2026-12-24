@@ -2,10 +2,12 @@
 """Play two builds of the engine against each other on a clock.
 
     python3 tools/match.py NEW OLD [--base 2] [--inc 0.02] [--seconds 50] [--games-at-once 4] [--seed 0]
+                           [--new-threads 1] [--old-threads 1]
 
 Every random 6-ply opening is played twice with colors swapped. NEW's custom
 "state" command acts as referee, so run tools/perft_check first if you
 changed move generation. Games already running are finished after --seconds.
+With more threads play fewer games at once, so they don't fight over the cores.
 """
 import argparse, collections, random, subprocess, threading, time
 
@@ -16,15 +18,19 @@ a.add_argument("--inc", type=float, default=0.02)
 a.add_argument("--seconds", type=float, default=50)
 a.add_argument("--games-at-once", type=int, default=4)
 a.add_argument("--seed", type=int, default=0)
+a.add_argument("--new-threads", type=int, default=1)
+a.add_argument("--old-threads", type=int, default=1)
 a = a.parse_args()
 end = time.time() + a.seconds
 result, lock, lowest, errors = collections.Counter(), threading.Lock(), [a.base], []
 
 
 class Engine:
-    def __init__(self, path):
+    def __init__(self, path, threads=1):
         self.path = path
         self.p = subprocess.Popen([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        if threads > 1:
+            self.send(f"setoption name Threads value {threads}")
 
     def send(self, text):
         self.p.stdin.write(text + "\n")
@@ -70,7 +76,7 @@ def play(new, old, referee, opening, new_side):
 
 
 def worker(seed):
-    rng, engines = random.Random(seed), [Engine(a.new), Engine(a.old), Engine(a.new)]
+    rng, engines = random.Random(seed), [Engine(a.new, a.new_threads), Engine(a.old, a.old_threads), Engine(a.new)]
     try:
         while time.time() < end:
             opening = []

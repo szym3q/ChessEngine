@@ -51,12 +51,9 @@ int main(int argc, char** argv) {
     while (std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() < seconds) {
         GameState state;
         std::vector<uint64_t> seen = {state.hash};
-        int halfmoves = 0;
         auto play = [&](const Move& m) {
-            const bool forgets = m.piece == 'P' || m.piece == 'p' || (m.captured != '.' && m.captured != 'c');
             makeMove(state, m);
-            halfmoves = forgets ? 0 : halfmoves + 1;
-            if (forgets) seen.clear();
+            if (state.halfmoveClock == 0) seen.clear(); // nothing before it can ever repeat
             seen.push_back(state.hash);
         };
 
@@ -76,7 +73,7 @@ int main(int argc, char** argv) {
             if (const int over = checkGameOver(state)) { result = over == 1 ? 1 : over == 2 ? -1 : 0; break; }
             int repeats = 0;
             for (uint64_t h : seen) repeats += h == state.hash;
-            if (repeats >= 3 || halfmoves >= 100 || cantWin(state.board)) break;
+            if (repeats >= 3 || state.halfmoveClock >= 100 || cantWin(state.board)) break;
 
             gamePly = static_cast<int>(seen.size());
             std::copy(seen.begin(), seen.end(), gameHistory);

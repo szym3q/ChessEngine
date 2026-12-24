@@ -32,7 +32,8 @@ enum : int {
     VALUE = 0, SQUARE = VALUE + 6, DOUBLED = SQUARE + 6 * 64, ISOLATED, PASSED,
     KNIGHT_MOBILITY = PASSED + 8, BISHOP_MOBILITY, ROOK_MOBILITY, OPEN_FILE, HALF_OPEN_FILE,
     DANGER, KING_ATTACK = DANGER + 5, SAFE_CHECK = KING_ATTACK + 16, SHIELD = SAFE_CHECK + 4, STORM = SHIELD + 4,
-    COUNT = STORM + 5
+    TO_MOVE = STORM + 5, BISHOP_PAIR, OUTPOST, THREAT = OUTPOST + 2, CONNECTED = THREAT + 4,
+    BLOCKED_PASSED = CONNECTED + 8, PASSED_OWN_KING, PASSED_ENEMY_KING, COUNT
 };
 using Weights = std::vector<double>; // [phase * COUNT + place]
 
@@ -56,6 +57,14 @@ template <typename Struct, typename Action> void forEachWeight(Struct& w, Action
         for (int i = 0; i < 4; i++) one(SAFE_CHECK + i, w.safeCheck[phase][i]);
         for (int i = 0; i < 4; i++) one(SHIELD + i, w.pawnShield[phase][i]);
         for (int i = 0; i < 5; i++) one(STORM + i, w.pawnStorm[phase][i]);
+        one(TO_MOVE, w.toMove[phase]);
+        one(BISHOP_PAIR, w.bishopPair[phase]);
+        for (int i = 0; i < 2; i++) one(OUTPOST + i, w.outpost[phase][i]);
+        for (int i = 0; i < 4; i++) one(THREAT + i, w.threat[phase][i]);
+        for (int i = 0; i < 8; i++) one(CONNECTED + i, w.connectedPawn[phase][i]);
+        one(BLOCKED_PASSED, w.blockedPassedPawn[phase]);
+        one(PASSED_OWN_KING, w.passedOwnKing[phase]);
+        one(PASSED_ENEMY_KING, w.passedEnemyKing[phase]);
     }
 }
 
@@ -127,9 +136,53 @@ void findKingSafety(const Board& b, int side, int* times) {
     }
 }
 
+// What one side's pieces attack, and pawns that work together
+void findThreats(const Board& b, int side, int* times) {
+    const Bitboard pieces[2][6] = {
+        {b.whitePawns, b.whiteKnights, b.whiteBishops, b.whiteRooks, b.whiteQueens, b.whiteKing},
+        {b.blackPawns, b.blackKnights, b.blackBishops, b.blackRooks, b.blackQueens, b.blackKing}};
+    const Occupancy all = b.getOccupancy();
+    const int sign = side == 0 ? 1 : -1;
+
+    int attackers[64] = {}, defenders[64] = {}; // attackers: one bit per piece type
+    for (int s : {side, side ^ 1})
+        for (int t = 0; t < 6; t++)
+            for (Bitboard left = pieces[s][t]; left; left &= left - 1)
+                for (Bitboard to = attacksFrom(t, __builtin_ctzll(left), s, all.allPieces); to; to &= to - 1)
+                    (s == side ? attackers : defenders)[__builtin_ctzll(to)] |= 1 << t;
+
+    for (int t = 0; t < 5; t++)
+        for (Bitboard left = pieces[side ^ 1][t]; left; left &= left - 1) {
+            const int sq = __builtin_ctzll(left);
+            if (t >= 1 && (attackers[sq] & 1)) times[THREAT] += sign;
+            if (t >= 3 && (attackers[sq] & 6)) times[THREAT + 1] += sign;
+            if (t == 4 && (attackers[sq] & 8)) times[THREAT + 2] += sign;
+            if (attackers[sq] && !defenders[sq]) times[THREAT + 3] += sign;
+        }
+
+    for (Bitboard left = pieces[side][0]; left; left &= left - 1) {
+        const int sq = __builtin_ctzll(left);
+        const bool beside = (sq % 8 > 0 && (pieces[side][0] >> (sq - 1) & 1)) || (sq % 8 < 7 && (pieces[side][0] >> (sq + 1) & 1));
+        if (beside || (attackers[sq] & 1)) times[CONNECTED + (side == 0 ? sq / 8 : 7 - sq / 8)] += sign;
+    }
+    for (int t : {1, 2})
+        for (Bitboard left = pieces[side][t]; left; left &= left - 1) {
+            const int sq = __builtin_ctzll(left), advanced = side == 0 ? sq / 8 : 7 - sq / 8;
+            if (advanced < 3 || advanced > 5 || !(attackers[sq] & 1)) continue;
+            bool chased = false;
+            for (Bitboard p = pieces[side ^ 1][0]; p; p &= p - 1) {
+                const int pawn = __builtin_ctzll(p);
+                chased |= std::abs(pawn % 8 - sq % 8) == 1 && (pawn / 8 - sq / 8) * sign > 0;
+            }
+            if (!chased) times[OUTPOST + t - 1] += sign;
+        }
+    if (__builtin_popcountll(pieces[side][2]) >= 2) times[BISHOP_PAIR] += sign;
+}
+
 // The same things Evaluation::evaluate looks at, White's count minus Black's
-void findOccurrences(const Board& b, std::vector<Occurrence>& out) {
+void findOccurrences(const Board& b, bool blackToMove, std::vector<Occurrence>& out) {
     int times[COUNT] = {};
+    times[TO_MOVE] = blackToMove ? -1 : 1;
     const Bitboard pieces[2][6] = {
         {b.whitePawns, b.whiteKnights, b.whiteBishops, b.whiteRooks, b.whiteQueens, b.whiteKing},
         {b.blackPawns, b.blackKnights, b.blackBishops, b.blackRooks, b.blackQueens, b.blackKing}};
@@ -162,7 +215,16 @@ void findOccurrences(const Board& b, std::vector<Occurrence>& out) {
                     if (behind) times[DOUBLED] += sign;
                     if (!pawnOn(own[0], file - 1, -1) && !pawnOn(own[0], file + 1, -1)) times[ISOLATED] += sign;
                     if (!pawnOn(enemy[0], file - 1, rank) && !pawnOn(enemy[0], file, rank) && !pawnOn(enemy[0], file + 1, rank))
-                        times[PASSED + (side == 0 ? rank : 7 - rank)] += sign;
+                    {
+                        const int advanced = side == 0 ? rank : 7 - rank, front = sq + 8 * sign;
+                        times[PASSED + advanced] += sign;
+                        if ((side == 0 ? all.blackPieces : all.whitePieces) >> front & 1) times[BLOCKED_PASSED] += sign;
+                        auto steps = [&](int king) { return std::max(std::abs(king % 8 - front % 8), std::abs(king / 8 - front / 8)); };
+                        if (advanced >= 3) {
+                            times[PASSED_OWN_KING] += sign * steps(king) * (advanced - 2);
+                            times[PASSED_ENEMY_KING] += sign * steps(__builtin_ctzll(enemy[5])) * (advanced - 2);
+                        }
+                    }
                 }
                 const Square s = static_cast<Square>(sq);
                 if (t == 1) times[KNIGHT_MOBILITY] += sign * (__builtin_popcountll(getKnightAttacks(s) & ~ownPieces) - 4);
@@ -179,6 +241,7 @@ void findOccurrences(const Board& b, std::vector<Occurrence>& out) {
             }
         times[DANGER + std::min(danger, 4)] += sign;
         findKingSafety(b, side, times);
+        findThreats(b, side, times);
     }
     for (int i = 0; i < COUNT; i++)
         if (times[i]) out.push_back({static_cast<int16_t>(i), static_cast<int16_t>(times[i])});
@@ -278,6 +341,14 @@ std::string format(const EvalWeights& w) {
     lists("safeCheck", w.safeCheck[MG], w.safeCheck[EG], 4);
     lists("pawnShield", w.pawnShield[MG], w.pawnShield[EG], 4);
     lists("pawnStorm", w.pawnStorm[MG], w.pawnStorm[EG], 5);
+    pair("toMove", w.toMove);
+    pair("bishopPair", w.bishopPair);
+    lists("outpost", w.outpost[MG], w.outpost[EG], 2);
+    lists("threat", w.threat[MG], w.threat[EG], 4);
+    lists("connectedPawn", w.connectedPawn[MG], w.connectedPawn[EG], 8);
+    pair("blockedPassedPawn", w.blockedPassedPawn);
+    pair("passedOwnKing", w.passedOwnKing);
+    pair("passedEnemyKing", w.passedEnemyKing);
     return s.str() + "};\n";
 }
 
@@ -310,6 +381,7 @@ int main(int argc, char** argv) {
         if (!in) { std::cerr << "can't open " << files[f] << "\n"; return 1; }
         TrainingPosition p;
         while (in.read(reinterpret_cast<char*>(&p), sizeof p)) {
+            if (Evaluation::hasLoneKing(p.board)) continue;
             Data& data = p.game % 10 == 0 ? check : train;
             (p.game % 10 == 0 ? checkScores : trainScores).push_back(p.score);
             const Board& b = p.board;
@@ -317,14 +389,16 @@ int main(int argc, char** argv) {
                 + 2 * __builtin_popcountll(b.whiteRooks | b.blackRooks) + 4 * __builtin_popcountll(b.whiteQueens | b.blackQueens));
             Example e;
             e.first = static_cast<uint32_t>(data.occurrences.size());
-            findOccurrences(b, data.occurrences);
+            findOccurrences(b, p.blackToMove, data.occurrences);
             e.last = static_cast<uint32_t>(data.occurrences.size());
             e.middlegame = phase / 24.0f;
             e.result = e.target = (p.result + 1) / 2.0f;
 
             GameState state;
             state.board = b;
-            if (std::abs(scoreOf(data, e, start) - Evaluation::evaluate(state)) > 1.01) {
+            state.sideToMove = p.blackToMove ? BLACK : WHITE;
+            const int score = p.blackToMove ? -Evaluation::evaluate(state) : Evaluation::evaluate(state);
+            if (std::abs(scoreOf(data, e, start) - score) > 1.01) {
                 std::cerr << "STOPPED: findOccurrences doesn't match Evaluation::evaluate. Update it, or rebuild tune.\n";
                 return 1;
             }

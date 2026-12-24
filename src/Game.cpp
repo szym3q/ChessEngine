@@ -102,6 +102,10 @@ bool makeMove(GameState& state, const Move& move) {
     state.sideToMove = them;
     state.hash ^= castlingKey(state) ^ enPassantKey(state) ^ sideKey;
     
+    const bool isCapture = move.captured != '.' && move.captured != 'c';
+    const bool isPawnMove = move.piece == 'P' || move.piece == 'p';
+    state.halfmoveClock = isCapture || isPawnMove ? 0 : state.halfmoveClock + 1;
+
     // legality check: Did this move leave our King in check?
     Bitboard myKingBoard = (us == WHITE) ? board.whiteKing : board.blackKing;
     if (myKingBoard == 0) return false; // Fail-safe (should never happen in normal chess)

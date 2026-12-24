@@ -50,9 +50,11 @@ cmake ..
 make -j
 
 
-./ChessGUI - play against this engine in aa gui form
+./ChessGUI - play against this engine in a desktop window (start it from the build folder)
 ./ChessEngine - engine with UCI communication
 ```
+
+The engine uses one thread by default. In a UCI chess program, set the `Threads` option to let it search on more cores.
 
 ## Playing in the Browser
 
@@ -63,4 +65,4 @@ cmake --build build --target ChessEngine
 python3 web/server.py
 ```
 
-It prints the address to open on other devices. Several people can play at once, each in their own game. On "Full power" you can play with a clock (minutes per player plus seconds per move), and the engine plans its thinking time from what it has left. The server has no login, so run it only on a network you trust.
+It prints the address to open on other devices. Several people can play at once, each in their own game. On "Full power" you can play with a clock (minutes per player plus seconds per move), and the engine plans its thinking time from what it has left. That level searches on most of the computer's cores, shared between the games thinking at that moment. The server has no login, so run it only on a network you trust.
