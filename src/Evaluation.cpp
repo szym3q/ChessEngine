@@ -1,6 +1,7 @@
 #include "Evaluation.h"
 #include "Board.h"
 #include "GameState.h"
+#include "Magics.h"
 #include <cstdint>
 #include <algorithm> // For std::min
 
@@ -16,7 +17,19 @@ const int ISOLATED_PAWN_PENALTY = -20;
 const int MOBILITY_BONUS_KNIGHT = 4;
 const int MOBILITY_BONUS_BISHOP = 3;
 
+// Passed pawns, by how far they've advanced: index 1 is the start rank, 6 is one step from promoting
+const int PASSED_PAWN_MG[8] = {0, 5, 5, 10, 20, 35, 60, 0};
+const int PASSED_PAWN_EG[8] = {0, 10, 15, 30, 50, 80, 120, 0};
+
+const int ROOK_MOBILITY_MG = 2;
+const int ROOK_MOBILITY_EG = 4;
+const int ROOK_OPEN_FILE_MG = 20; // no pawns on the rook's file
+const int ROOK_OPEN_FILE_EG = 10;
+const int ROOK_HALF_OPEN_FILE_MG = 10; // only enemy pawns on it
+const int ROOK_HALF_OPEN_FILE_EG = 5;
+
 // --- MIDDLEGAME PSTs ---
+// Every table is written as White sees the board: rank 8 on top, a-file on the left
 const int Evaluation::pawnPST[64] = {
       0,  0,  0,  0,  0,  0,  0,  0,
      50, 50, 50, 50, 50, 50, 50, 50,
@@ -73,14 +86,14 @@ const int Evaluation::queenPST[64] = {
 };
 
 const int Evaluation::kingPST[64] = {
-     20, 30, 50,-20,-20,-20, 50, 20, 
-     20, 20,  0,  0,  0,  0, 20, 20,
-    -10,-20,-20,-20,-20,-20,-20,-10,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
+    -30,-40,-40,-50,-50,-40,-40,-30,
     -20,-30,-30,-40,-40,-30,-30,-20,
-    -30,-40,-40,-50,-50,-40,-40,-30,
-    -30,-40,-40,-50,-50,-40,-40,-30,
-    -30,-40,-40,-50,-50,-40,-40,-30,
-    -30,-40,-40,-50,-50,-40,-40,-30
+    -10,-20,-20,-20,-20,-20,-20,-10,
+     20, 20,  0,  0,  0,  0, 20, 20,
+     20, 30, 50,-20,-20,-20, 50, 20
 };
 
 //endgame
@@ -128,7 +141,7 @@ int Evaluation::evaluate(const GameState& state) {
         while (pieces) {
             int sq = __builtin_ctzll(pieces);
             mat += pieceValue;
-            int tableSq = isWhite ? sq : (sq ^ 56); 
+            int tableSq = isWhite ? (sq ^ 56) : sq; // tables are written with rank 8 first
             mg += mgPst[tableSq];
             eg += egPst[tableSq];
             pieces &= pieces - 1;
@@ -181,6 +194,31 @@ int Evaluation::evaluate(const GameState& state) {
     //it perfroms vbetter when calculation for both phases
     mgScore += pawnStructureScore;
     egScore += pawnStructureScore;
+
+    // PASSED PAWNS: no enemy pawn ahead on the same or a neighbouring file
+    // Squares that enemy pawns block or guard now, or could once they advance
+    Bitboard bPawnPath = board.blackPawns >> 8;
+    bPawnPath |= bPawnPath >> 8;
+    bPawnPath |= bPawnPath >> 16;
+    bPawnPath |= bPawnPath >> 32;
+    bPawnPath |= ((bPawnPath & ~FILE_A) >> 1) | ((bPawnPath & ~FILE_H) << 1);
+
+    Bitboard wPawnPath = board.whitePawns << 8;
+    wPawnPath |= wPawnPath << 8;
+    wPawnPath |= wPawnPath << 16;
+    wPawnPath |= wPawnPath << 32;
+    wPawnPath |= ((wPawnPath & ~FILE_A) >> 1) | ((wPawnPath & ~FILE_H) << 1);
+
+    for (Bitboard passed = board.whitePawns & ~bPawnPath; passed; passed &= passed - 1) {
+        int advanced = __builtin_ctzll(passed) / 8;
+        mgScore += PASSED_PAWN_MG[advanced];
+        egScore += PASSED_PAWN_EG[advanced];
+    }
+    for (Bitboard passed = board.blackPawns & ~wPawnPath; passed; passed &= passed - 1) {
+        int advanced = 7 - __builtin_ctzll(passed) / 8;
+        mgScore -= PASSED_PAWN_MG[advanced];
+        egScore -= PASSED_PAWN_EG[advanced];
+    }
 
     //KING SAFETY 
     int kingSafetyScore = 0;
@@ -243,13 +281,7 @@ int Evaluation::evaluate(const GameState& state) {
     Bitboard wBishops = board.whiteBishops;
     while (wBishops) {
         int sq = __builtin_ctzll(wBishops);
-        int r = sq / 8;
-        int c = sq % 8;
-        int moves = 0;
-        for (int i = 1; r + i < 8 && c + i < 8; i++) { moves++; if (allPieces & (1ULL << ((r + i) * 8 + c + i))) break; }
-        for (int i = 1; r + i < 8 && c - i >= 0; i++) { moves++; if (allPieces & (1ULL << ((r + i) * 8 + c - i))) break; }
-        for (int i = 1; r - i >= 0 && c + i < 8; i++) { moves++; if (allPieces & (1ULL << ((r - i) * 8 + c + i))) break; }
-        for (int i = 1; r - i >= 0 && c - i >= 0; i++) { moves++; if (allPieces & (1ULL << ((r - i) * 8 + c - i))) break; }
+        int moves = __builtin_popcountll(getBishopAttacks(static_cast<Square>(sq), allPieces));
         mobilityScore += (moves - 6) * MOBILITY_BONUS_BISHOP; 
         wBishops &= wBishops - 1;
     }
@@ -257,13 +289,7 @@ int Evaluation::evaluate(const GameState& state) {
     Bitboard bBishops = board.blackBishops;
     while (bBishops) {
         int sq = __builtin_ctzll(bBishops);
-        int r = sq / 8;
-        int c = sq % 8;
-        int moves = 0;
-        for (int i = 1; r + i < 8 && c + i < 8; i++) { moves++; if (allPieces & (1ULL << ((r + i) * 8 + c + i))) break; }
-        for (int i = 1; r + i < 8 && c - i >= 0; i++) { moves++; if (allPieces & (1ULL << ((r + i) * 8 + c - i))) break; }
-        for (int i = 1; r - i >= 0 && c + i < 8; i++) { moves++; if (allPieces & (1ULL << ((r - i) * 8 + c + i))) break; }
-        for (int i = 1; r - i >= 0 && c - i >= 0; i++) { moves++; if (allPieces & (1ULL << ((r - i) * 8 + c - i))) break; }
+        int moves = __builtin_popcountll(getBishopAttacks(static_cast<Square>(sq), allPieces));
         mobilityScore -= (moves - 6) * MOBILITY_BONUS_BISHOP; 
         bBishops &= bBishops - 1;
     }
@@ -271,6 +297,27 @@ int Evaluation::evaluate(const GameState& state) {
     //lik pawns structure 
     mgScore += mobilityScore;
     egScore += mobilityScore;
+
+    // ROOKS: mobility and open files
+    auto evaluateRooks = [&](Bitboard rooks, Bitboard ownPawns, Bitboard enemyPawns, int sign) {
+        for (; rooks; rooks &= rooks - 1) {
+            Square sq = static_cast<Square>(__builtin_ctzll(rooks));
+            int moves = __builtin_popcountll(getRookAttacks(sq, allPieces)) - 7;
+            int mg = moves * ROOK_MOBILITY_MG;
+            int eg = moves * ROOK_MOBILITY_EG;
+
+            Bitboard file = FILE_A << fileOf(sq);
+            if (!(file & ownPawns)) {
+                bool open = !(file & enemyPawns);
+                mg += open ? ROOK_OPEN_FILE_MG : ROOK_HALF_OPEN_FILE_MG;
+                eg += open ? ROOK_OPEN_FILE_EG : ROOK_HALF_OPEN_FILE_EG;
+            }
+            mgScore += sign * mg;
+            egScore += sign * eg;
+        }
+    };
+    evaluateRooks(board.whiteRooks, board.whitePawns, board.blackPawns, 1);
+    evaluateRooks(board.blackRooks, board.blackPawns, board.whitePawns, -1);
 
     // TAPERED EVALUATION - blend two scores beased on continuoas game phase
     int totalScore = (mgScore * phase + egScore * (24 - phase)) / 24;

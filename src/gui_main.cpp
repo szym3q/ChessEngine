@@ -261,7 +261,9 @@ int main() {
 
                 if (!stopSearch) { 
                     GameState& currentState = history[currentTurn];
-                    bool isEngineTurn = engineEnabled && !isAnalysisBoard && (currentState.sideToMove == (enginePlaysWhite ? WHITE : BLACK));
+                    // Scores are from this side's view. Remember it, because the engine's move below switches sides
+                    const Side searchedSide = currentState.sideToMove;
+                    bool isEngineTurn = engineEnabled && !isAnalysisBoard && (searchedSide == (enginePlaysWhite ? WHITE : BLACK));
 
                     if (isEngineTurn && !topMoves.empty()) {
                         GameState nextState = currentState;
@@ -274,12 +276,12 @@ int main() {
                     } 
                     
                     if (!topMoves.empty()) {
-                        int standardScore = (history[currentTurn].sideToMove == WHITE) ? topMoves[0].score : -topMoves[0].score;
+                        int standardScore = (searchedSide == WHITE) ? topMoves[0].score : -topMoves[0].score;
                         currentEval = (std::abs(standardScore) > 90000) ? ((standardScore > 0) ? 10.0f : -10.0f) : (standardScore / 100.0f);
                         
                         topMovesText = "";
                         for (int i = 0; i < std::min(4, (int)topMoves.size()); i++) {
-                            int sScore = (history[currentTurn].sideToMove == WHITE) ? topMoves[i].score : -topMoves[i].score;
+                            int sScore = (searchedSide == WHITE) ? topMoves[i].score : -topMoves[i].score;
                             topMovesText += std::to_string(i+1) + ": " + topMoves[i].notation + "  (";
                             if (std::abs(sScore) > 90000) topMovesText += (sScore > 0 ? "+M" : "-M");
                             else topMovesText += (sScore > 0 ? "+" : "") + formatEval(sScore / 100.0f);
@@ -299,7 +301,13 @@ int main() {
             if (isEngineTurn || (needsAnalysis && isAnalysisBoard)) {
                 stopSearch = false; 
                 clearTT();          
-                futureMoves = std::async(std::launch::async, getTopMoves, currentState, engineDepth);
+
+                // Tell the search which positions were already played, so it can avoid (or aim for) repetitions
+                gamePly = 0;
+                for (int i = std::max(0, currentTurn + 1 - MAX_HISTORY / 2); i <= currentTurn; i++)
+                    gameHistory[gamePly++] = history[i].hash;
+
+                futureMoves = std::async(std::launch::async, getTopMoves, currentState, engineDepth, 4); // the top 4 are shown
                 isThinking = true;
                 needsAnalysis = false;
                 topMovesText = "Thinking... (Depth " + std::to_string(engineDepth) + ")";

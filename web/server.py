@@ -23,8 +23,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 ENGINE = ROOT / "build" / "ChessEngine"
 MOVE_RE = re.compile(r"[a-h][1-8][a-h][1-8][qrbn]?")
-MAX_MOVES = 900  # the engine stores at most 1024 positions, search included
+MAX_MOVES = 900  # just a sanity limit on requests
 
+SHOWN_LINES = 3  # best lines sent to the browser; the engine prints at most 3
+ALL_MOVES = 256  # more than any position has
 # "spread" is how many centipawns worse a move can be and still be tempting.
 LEVELS = {
     "beginner": {"go": "go depth 1 movetime 1000", "spread": 400},
@@ -154,7 +156,11 @@ def bot_move(engine, moves, level, clock, client):
         left, inc = clock
         go = f"go wtime {left} btime {left} winc {inc} binc {inc}"
         timeout += left / 1000
-    lines = engine.ask([position(moves), go], "bestmove", timeout, client)
+    # Easier levels pick from all moves, so every score has to be exact. That's slower,
+    # so the others only ask for the lines shown.
+    exact = ALL_MOVES if settings["spread"] else SHOWN_LINES
+    commands = [f"setoption name MultiPV value {exact}", position(moves), go]
+    lines = engine.ask(commands, "bestmove", timeout, client)
     ranked, best_lines, info = [], [], {}
     for line in lines:
         if line.startswith("info string ranked"):

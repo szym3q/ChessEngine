@@ -15,7 +15,8 @@ extern Move killerMoves[64][2];
 extern int history[64][64];
 
 //--- History for avoidong 3 fold repetition draws
-extern uint64_t gameHistory[1024];
+const int MAX_HISTORY = 1024;
+extern uint64_t gameHistory[MAX_HISTORY];
 extern int gamePly;
 
 struct AnalyzedMove {
@@ -31,8 +32,10 @@ void clearTT();     // Wipes the transposition table memory
 int quiescenceSearch(GameState& state, int alpha, int beta);
 
 bool isKingInCheck(const GameState& state);
-int search(GameState& state, int depth, int alpha, int beta);
+int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove = true);
 int checkGameOver(const GameState& state);
-std::vector<AnalyzedMove> getTopMoves(GameState state, int depth);
+// The best exactMoves moves get exact scores. The rest only get an upper limit, which is much
+// faster: use 1 to just play the best move, and more when other moves' scores matter too.
+std::vector<AnalyzedMove> getTopMoves(GameState state, int depth, int exactMoves);
 
 uint64_t generateHash(const GameState& state);

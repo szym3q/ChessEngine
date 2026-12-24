@@ -4,9 +4,11 @@
 #include "Game.h"
 #include "utils.h"
 #include "uci.h"
+#include "Zobrist.h"
 #include <algorithm>
 #include <random>
 #include <chrono>
+#include <functional>
 #include <iostream>
 
 const int INFINITY_SCORE = 1000000;
@@ -25,10 +27,10 @@ uint64_t castlingKeys[16];
 uint64_t enPassantKeys[8];
 
 // --- TRUE GAME HISTORY (Draw Detection) ---
-uint64_t searchStack[1024]; 
+uint64_t searchStack[MAX_HISTORY]; 
 int searchPly = 0;
 
-uint64_t gameHistory[1024];
+uint64_t gameHistory[MAX_HISTORY];
 int gamePly = 0;
 
 void initZobrist() {
@@ -41,25 +43,17 @@ void initZobrist() {
     for (int i = 0; i < 8; i++) enPassantKeys[i] = rng();
 }
 
+// Computes the hash from scratch. makeMove updates state.hash instead, which is much faster.
 uint64_t generateHash(const GameState& state) {
     uint64_t hash = 0;
     for (int sq = 0; sq < 64; sq++) {
         char p = const_cast<Board&>(state.board).getPieceAt(static_cast<Square>(sq));
         if (p != '.') {
-            int pIdx = 0;
-            switch(p) {
-                case 'P': pIdx = 0; break; case 'N': pIdx = 1; break; case 'B': pIdx = 2; break;
-                case 'R': pIdx = 3; break; case 'Q': pIdx = 4; break; case 'K': pIdx = 5; break;
-                case 'p': pIdx = 6; break; case 'n': pIdx = 7; break; case 'b': pIdx = 8; break;
-                case 'r': pIdx = 9; break; case 'q': pIdx = 10; break; case 'k': pIdx = 11; break;
-            }
-            hash ^= pieceKeys[pIdx][sq];
+            hash ^= pieceKeys[pieceIndex(p)][sq];
         }
     }
     if (state.sideToMove == BLACK) hash ^= sideKey;
-    int castling = (state.whiteKingSide ? 1 : 0) | (state.whiteQueenSide ? 2 : 0) | (state.blackKingSide ? 4 : 0) | (state.blackQueenSide ? 8 : 0);
-    hash ^= castlingKeys[castling];
-    if (state.enPassantSquare != -1) hash ^= enPassantKeys[state.enPassantSquare % 8];
+    hash ^= castlingKey(state) ^ enPassantKey(state);
     return hash;
 }
 
@@ -177,13 +171,22 @@ int quiescenceSearch(GameState& state, int alpha, int beta) {
     return bestScore;
 }
 
+// Anything besides king and pawns?
+static bool hasPieces(const GameState& state) {
+    const Board& b = state.board;
+    return (state.sideToMove == WHITE) ? (b.whiteKnights | b.whiteBishops | b.whiteRooks | b.whiteQueens)
+                                       : (b.blackKnights | b.blackBishops | b.blackRooks | b.blackQueens);
+}
+
 // --- 2. MAIN SEARCH ---
-int search(GameState& state, int depth, int alpha, int beta) {
+int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove) {
     searchNodes++;
     if (stopSearch) return 0;
 
+    if (searchPly >= MAX_HISTORY) return Evaluation::evaluate(state); // no room left to track positions
+
     int alphaOrig = alpha;
-    uint64_t hash = generateHash(state);
+    uint64_t hash = state.hash;
 
     int repCount = 0;
     for (int i = searchPly - 2; i >= 0; i -= 2) {
@@ -214,11 +217,16 @@ int search(GameState& state, int depth, int alpha, int beta) {
 
     if (depth <= 0) return quiescenceSearch(state, alpha, beta);
     
-    if (depth >= 3 && !isKingInCheck(state)) {
+    const bool inCheck = isKingInCheck(state);
+
+    // Null move: if even passing is good enough, a real move will be too. That's not true when every
+    // move makes things worse (zugzwang), which mostly happens with only king and pawns.
+    if (allowNullMove && depth >= 3 && !inCheck && hasPieces(state)) {
         GameState nullState = state;
         nullState.sideToMove = (state.sideToMove == WHITE) ? BLACK : WHITE;
         nullState.enPassantSquare = -1; 
-        int nullScore = -search(nullState, depth - 3, -beta, -beta + 1);
+        nullState.hash ^= sideKey ^ enPassantKey(state);
+        int nullScore = -search(nullState, depth - 3, -beta, -beta + 1, false);
         if (stopSearch) return 0; 
         if (nullScore >= beta) return nullScore; 
     }
@@ -247,7 +255,7 @@ int search(GameState& state, int depth, int alpha, int beta) {
             bool givesCheck = isKingInCheck(nextState);
             int extension = givesCheck ? 1 : 0; 
 
-            if (movesSearched >= 4 && depth >= 3 && isQuiet && !isKingInCheck(state) && !givesCheck) {
+            if (movesSearched >= 4 && depth >= 3 && isQuiet && !inCheck && !givesCheck) {
                 // search with a NULL WINDOW to avoid false scores
                 score = -search(nextState, depth - 2 + extension, -alpha - 1, -alpha);
                 if (score > alpha && score < beta) {
@@ -279,7 +287,7 @@ int search(GameState& state, int depth, int alpha, int beta) {
     
     if (stopSearch) return 0; 
 
-    if (legalMoves == 0) return isKingInCheck(state) ? -MATE_SCORE - depth : 0;
+    if (legalMoves == 0) return inCheck ? -MATE_SCORE - depth : 0;
 
     tte.key = hash;
     tte.depth = depth;
@@ -310,7 +318,7 @@ std::vector<Move> getLine(GameState state, const Move& first, int maxLength) {
     std::vector<Move> line = {first};
     makeMove(state, first);
     while (static_cast<int>(line.size()) < maxLength) {
-        uint64_t h = generateHash(state);
+        uint64_t h = state.hash;
         const TTEntry& tte = tt[h % TT_SIZE];
         // Only exact entries hold a real best move, the others are just cutoffs
         if (tte.key != h || tte.flag != HASH_EXACT || tte.bestMove.from == static_cast<Square>(-1)) break;
@@ -320,11 +328,15 @@ std::vector<Move> getLine(GameState state, const Move& first, int maxLength) {
     return line;
 }
 
-std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth) {
+std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth, int exactMoves) {
+    exactMoves = std::max(1, exactMoves);
     std::vector<AnalyzedMove> finalAnalyzed;
     auto startTime = std::chrono::high_resolution_clock::now(); 
     searchNodes = 0;
     int lastScore = 0; 
+
+    // What worked in earlier searches still helps, but newer results should count more
+    for (auto& row : history) for (int& value : row) value /= 2;
     
     searchPly = gamePly;
     for (int i = 0; i < gamePly; i++) searchStack[i] = gameHistory[i];
@@ -350,6 +362,7 @@ std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth) {
         std::stable_sort(scoredMoves.begin(), scoredMoves.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
 
         std::vector<AnalyzedMove> currentDepthAnalyzed;
+        std::vector<int> bestScores; // the best exactMoves scores at this depth, highest first
 
         for (const auto& scoredMove : scoredMoves) {
             if (stopSearch) break;
@@ -359,16 +372,24 @@ std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth) {
                 char piece = const_cast<Board&>(state.board).getPieceAt(scoredMove.first.from);
                 std::string notation = toAlgebraic(scoredMove.first, piece);
                 
-                // exact root eval 
-                int score = -search(nextState, d - 1, -INFINITY_SCORE, INFINITY_SCORE);
+                // A move that can't get into the top exactMoves only has to be proven worse than them.
+                // Until that many moves have a score, every move gets a full window.
+                bool topIsFull = static_cast<int>(bestScores.size()) == exactMoves;
+                int scoreToBeat = topIsFull ? bestScores.back() : -INFINITY_SCORE;
+                int score = -search(nextState, d - 1, -INFINITY_SCORE, -scoreToBeat);
 
                 if (stopSearch) break; 
+                if (score > scoreToBeat) {
+                    if (topIsFull) bestScores.pop_back();
+                    bestScores.insert(std::upper_bound(bestScores.begin(), bestScores.end(), score, std::greater<int>()), score);
+                }
                 currentDepthAnalyzed.push_back({scoredMove.first, score, notation});
             }
         }
         
         if (stopSearch) break;
 
+        // Stable, so an exact score stays ahead of an equal upper limit found after it
         std::stable_sort(currentDepthAnalyzed.begin(), currentDepthAnalyzed.end(), [](const AnalyzedMove& a, const AnalyzedMove& b) {
             return a.score > b.score;
         });
@@ -380,7 +401,7 @@ std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth) {
             lastScore = finalAnalyzed[0].score; 
             
             std::string pvLine = "";
-            for (size_t i = 0; i < finalAnalyzed.size() && i < 3; i++)
+            for (size_t i = 0; i < finalAnalyzed.size() && i < 3 && static_cast<int>(i) < exactMoves; i++)
                 finalAnalyzed[i].line = getLine(state, finalAnalyzed[i].move, d);
             for (const auto& m : finalAnalyzed[0].line) pvLine += moveToStr(m) + " ";
 

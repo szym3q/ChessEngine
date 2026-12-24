@@ -1,6 +1,10 @@
 #include "Game.h"
-// Helper to remove a specific piece from the board
-void removePiece(Board& board, Square sq, char piece) {
+#include "Zobrist.h"
+
+// Helper to remove a specific piece from the board (and from the hash)
+static void removePiece(GameState& state, Square sq, char piece) {
+    Board& board = state.board;
+    state.hash ^= pieceKeys[pieceIndex(piece)][sq];
     switch (piece) {
         case 'P': board.whitePawns = clearBit(board.whitePawns, sq); break;
         case 'N': board.whiteKnights = clearBit(board.whiteKnights, sq); break;
@@ -17,8 +21,10 @@ void removePiece(Board& board, Square sq, char piece) {
     }
 }
 
-// Helper to add a specific piece to the board
-void addPiece(Board& board, Square sq, char piece) {
+// Helper to add a specific piece to the board (and to the hash)
+static void addPiece(GameState& state, Square sq, char piece) {
+    Board& board = state.board;
+    state.hash ^= pieceKeys[pieceIndex(piece)][sq];
     switch (piece) {
         case 'P': board.whitePawns = setBit(board.whitePawns, sq); break;
         case 'N': board.whiteKnights = setBit(board.whiteKnights, sq); break;
@@ -42,34 +48,37 @@ bool makeMove(GameState& state, const Move& move) {
     
     char myPiece = (us == WHITE) ? move.piece : std::tolower(move.piece);
     
-    removePiece(board, move.from, myPiece);
+    // Take the old castling rights and en passant square out of the hash; the new ones go in below
+    state.hash ^= castlingKey(state) ^ enPassantKey(state);
+
+    removePiece(state, move.from, myPiece);
     
     // captures
     if (move.captured != '.' && move.captured != 'c' && move.captured != 'e') {
         char enemyPiece = board.getPieceAt(move.to); 
-        removePiece(board, move.to, enemyPiece);
+        removePiece(state, move.to, enemyPiece);
     }
     
     // En Passant 
     if (move.captured == 'e') {
         Square epPawnSq = static_cast<Square>((us == WHITE) ? move.to - 8 : move.to + 8);
-        removePiece(board, epPawnSq, (us == WHITE) ? 'p' : 'P');
+        removePiece(state, epPawnSq, (us == WHITE) ? 'p' : 'P');
     }
     
     // Promotions
     if (move.promotion != '.') {
         char promPiece = (us == WHITE) ? move.promotion : std::tolower(move.promotion);
-        addPiece(board, move.to, promPiece);
+        addPiece(state, move.to, promPiece);
     } else {
-        addPiece(board, move.to, myPiece);
+        addPiece(state, move.to, myPiece);
     }
     
     // castling 
     if (move.captured == 'c') {
-        if (move.to == G1) { removePiece(board, H1, 'R'); addPiece(board, F1, 'R'); }      // White King Side
-        else if (move.to == C1) { removePiece(board, A1, 'R'); addPiece(board, D1, 'R'); } // White Queen Side
-        else if (move.to == G8) { removePiece(board, H8, 'r'); addPiece(board, F8, 'r'); } // Black King Side
-        else if (move.to == C8) { removePiece(board, A8, 'r'); addPiece(board, D8, 'r'); } // Black Queen Side
+        if (move.to == G1) { removePiece(state, H1, 'R'); addPiece(state, F1, 'R'); }      // White King Side
+        else if (move.to == C1) { removePiece(state, A1, 'R'); addPiece(state, D1, 'R'); } // White Queen Side
+        else if (move.to == G8) { removePiece(state, H8, 'r'); addPiece(state, F8, 'r'); } // Black King Side
+        else if (move.to == C8) { removePiece(state, A8, 'r'); addPiece(state, D8, 'r'); } // Black Queen Side
     }
     
     // uppdate En Passant Target Square
@@ -91,6 +100,7 @@ bool makeMove(GameState& state, const Move& move) {
     
     //Swap Turns
     state.sideToMove = them;
+    state.hash ^= castlingKey(state) ^ enPassantKey(state) ^ sideKey;
     
     // legality check: Did this move leave our King in check?
     Bitboard myKingBoard = (us == WHITE) ? board.whiteKing : board.blackKing;

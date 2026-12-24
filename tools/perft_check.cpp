@@ -1,4 +1,5 @@
-// Checks move generation against published perft counts on five positions.
+// Checks move generation against published perft counts on five positions,
+// and that makeMove's updated hash always equals one computed from scratch.
 // Build: g++ -std=c++20 -O3 -march=native -Iinclude tools/perft_check.cpp $(ls src/*.cpp | grep -v -e main -e Renderer) -o build/perft_check
 #include "Search.h"
 #include "MoveGen.h"
@@ -6,13 +7,17 @@
 #include "Magics.h"
 #include <iostream>
 
+static uint64_t wrongHashes = 0;
+
 static uint64_t perft(const GameState& state, int depth) {
     if (depth == 0) return 1;
     MoveGen gen;
     uint64_t nodes = 0;
     for (const auto& m : gen.generateMoves(state)) {
         GameState next = state;
-        if (makeMove(next, m)) nodes += perft(next, depth - 1);
+        if (!makeMove(next, m)) continue;
+        if (next.hash != generateHash(next)) wrongHashes++;
+        nodes += perft(next, depth - 1);
     }
     return nodes;
 }
@@ -35,5 +40,6 @@ int main() {
         ok &= n == t.expected;
         std::cout << (n == t.expected ? "OK   " : "BAD  ") << n << " (expected " << t.expected << ")\n";
     }
-    return ok ? 0 : 1;
+    std::cout << (wrongHashes ? "BAD  " : "OK   ") << wrongHashes << " wrong hashes\n";
+    return ok && !wrongHashes ? 0 : 1;
 }

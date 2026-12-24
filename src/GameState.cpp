@@ -1,6 +1,12 @@
 #include "GameState.h"
+#include "Search.h"
 #include <sstream>
 #include <cctype>
+
+GameState::GameState() : sideToMove(WHITE), whiteKingSide(true), whiteQueenSide(true), blackKingSide(true), blackQueenSide(true), enPassantSquare(-1) {
+    board.createStartPosition();
+    hash = generateHash(*this);
+}
 
 void GameState::loadFEN(const std::string& fen) {
     board.clear();
@@ -58,4 +64,6 @@ void GameState::loadFEN(const std::string& fen) {
         int r = enPassantSquareStr[1] - '1';
         enPassantSquare = r * 8 + f;
     }
+
+    hash = generateHash(*this);
 }

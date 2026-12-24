@@ -27,6 +27,18 @@ Move parseMove(const std::string& moveStr, const GameState& state) {
 // Half-moves since the last capture or pawn move (50-move rule)
 static int halfmoveClock = 0;
 
+// Remembers a position for repetition detection. A capture or pawn move can't be undone, so
+// nothing before it can ever repeat and the list starts over.
+static void recordPosition(const GameState& state) {
+    if (halfmoveClock == 0) gamePly = 0;
+    // Only without any capture or pawn move for hundreds of moves: forget the older half
+    if (gamePly >= MAX_HISTORY / 2) {
+        std::copy(gameHistory + MAX_HISTORY / 4, gameHistory + gamePly, gameHistory);
+        gamePly -= MAX_HISTORY / 4;
+    }
+    gameHistory[gamePly++] = state.hash;
+}
+
 // Parses "position startpos moves e2e4" OR "position fen ... moves ..."
 void parsePosition(const std::string& command, GameState& state) {
     std::istringstream ss(command);
@@ -40,7 +52,7 @@ void parsePosition(const std::string& command, GameState& state) {
 
     if (token == "startpos") {
         state.loadFEN("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
-        gameHistory[gamePly++] = generateHash(state); // Save the starting position
+        recordPosition(state); // Save the starting position
         ss >> token; // might be "moves"
     } else if (token == "fen") {
         std::string fen = "";
@@ -48,7 +60,7 @@ void parsePosition(const std::string& command, GameState& state) {
             fen += token + " ";
         }
         state.loadFEN(fen);
-        gameHistory[gamePly++] = generateHash(state); // Save the starting position
+        recordPosition(state); // Save the starting position
     }
 
     // Apply any moves played on top of the position
@@ -64,7 +76,7 @@ void parsePosition(const std::string& command, GameState& state) {
                 
                 // --- NEW: Save the board hash after every single move! ---
                 // This builds a perfect memory of the entire match up to this exact moment.
-                gameHistory[gamePly++] = generateHash(state); 
+                recordPosition(state);
             }
         }
     }
@@ -107,7 +119,7 @@ void printState(const GameState& state) {
             std::cout << state.board.getPieceAt(static_cast<Square>(rank * 8 + file));
 
     int repetitions = 0;
-    uint64_t hash = generateHash(state);
+    uint64_t hash = state.hash;
     for (int i = 0; i < gamePly; i++) if (gameHistory[i] == hash) repetitions++;
 
     std::cout << (state.sideToMove == WHITE ? " w " : " b ") << isKingInCheck(state) << " "
@@ -130,6 +142,7 @@ void uciLoop() {
     GameState state;
     state.loadFEN("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
     
+    int multiPV = 1; // how many moves get exact scores and a line, set with setoption
     std::string line;
 
     // Listen for commands from the GUI
@@ -141,11 +154,19 @@ void uciLoop() {
         if (command == "uci") {
             std::cout << "id name My C++ Engine" << std::endl;
             std::cout << "id author You" << std::endl;
+            std::cout << "option name MultiPV type spin default 1 min 1 max 256" << std::endl;
             std::cout << "uciok" << std::endl;
         } 
         else if (command == "isready") {
             std::cout << "readyok" << std::endl;
         } 
+        else if (command == "setoption") {
+            // setoption name MultiPV value 3
+            std::string word, name;
+            int value = 0;
+            ss >> word >> name >> word;
+            if (name == "MultiPV" && ss >> value) multiPV = std::clamp(value, 1, 256);
+        }
         else if (command == "ucinewgame") {
             clearTT(); 
         }
@@ -211,7 +232,7 @@ void uciLoop() {
 
             softTimeLimitMs = softLimit;
             auto searchStart = std::chrono::steady_clock::now();
-            auto topMoves = getTopMoves(state, depth);
+            auto topMoves = getTopMoves(state, depth, multiPV);
             auto searchMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - searchStart).count();
             
             stopSearch = true; 
@@ -220,13 +241,14 @@ void uciLoop() {
             // Stopped before even depth 1 was done: finish depth 1 so there is always a move to play
             if (topMoves.empty()) {
                 stopSearch = false;
-                topMoves = getTopMoves(state, 1);
+                topMoves = getTopMoves(state, 1, multiPV);
             }
 
             // Totals for the whole search, including a last depth that was cut off
             std::cout << "info time " << searchMs << " nodes " << searchNodes << std::endl;
 
-            // Every root move with its score, best first (lets the web app play weaker levels)
+            // Every root move with its score, best first (lets the web app play weaker levels).
+            // Only the first MultiPV scores are exact, the others are upper limits.
             std::cout << "info string ranked";
             for (const auto& m : topMoves) std::cout << " " << moveToStr(m.move) << ":" << m.score;
             std::cout << std::endl;
