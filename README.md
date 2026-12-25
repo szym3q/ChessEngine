@@ -2,7 +2,7 @@
 
 A high-performance, UCI-compliant chess engine written entirely in C++ from scratch. 
 
-It plays at about **2650 Elo** on Stockfish's scale: that is the result of 300 fast games (5 seconds + 0.05 per move, one thread) against Stockfish limited to 2600, 2700 and 2800. Ratings of human players use a different scale. The engine uses a highly optimized bitboard architecture, advanced search heuristics, and a dynamic evaluation function to calculate millions of positions per second.
+It plays at roughly **2600 Elo** on Stockfish's scale, measured in fast games (2 to 5 seconds per player, one thread) against Stockfish limited to that strength. Ratings of human players use a different scale. The engine uses a highly optimized bitboard architecture, advanced search heuristics, and a dynamic evaluation function to calculate millions of positions per second.
 
 ## Features
 
