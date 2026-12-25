@@ -41,9 +41,16 @@ const ClockPreset CLOCKS[] = {{"No clock", 0, 0}, {"1 + 0", 1, 0}, {"3 + 2", 3, 
 
 struct PlayerView {
     std::string name;
+    bool isComputer = false;
     bool showClock = false;
     int timeLeftMs = 0;
     bool active = false; // it's this side's turn
+};
+
+// One of the best moves on the analysis board, with what the computer expects after it
+struct AnalysisLine {
+    std::string score;              // for White
+    std::vector<std::string> moves; // with move numbers, the best move first
 };
 
 struct GameView {
@@ -70,7 +77,7 @@ struct GameView {
     bool showResult = true; // the band across the board after a game
 
     float evaluation = 0; // in pawns, for White
-    std::vector<std::string> lines; // analysis results
+    std::vector<AnalysisLine> lines; // analysis results, best first
 };
 
 // Draws the screens. It also remembers where the buttons of the last screen are, so a click can never
@@ -94,6 +101,8 @@ private:
     struct Button { sf::FloatRect area; Click click; };
 
     void text(sf::RenderWindow& window, const std::string& string, float x, float middleY, int size, sf::Color color, Align align = Align::Left);
+    // Continues on the next row where needed, and leaves out what doesn't fit in the rows. The first word is bright
+    void words(sf::RenderWindow& window, const std::vector<std::string>& list, sf::FloatRect area, float rowHeight, int size);
     void box(sf::RenderWindow& window, sf::FloatRect area, sf::Color color);
     void button(sf::RenderWindow& window, sf::FloatRect area, const std::string& label, Click click, sf::Vector2f mouse,
                 Style style = Style::Normal, bool enabled = true, int size = 20);
@@ -102,7 +111,7 @@ private:
 
     void drawBoard(sf::RenderWindow& window, const GameView& view);
     void drawPanel(sf::RenderWindow& window, const GameView& view, sf::Vector2f mouse);
-    void drawPlayer(sf::RenderWindow& window, const PlayerView& player, float y);
+    void drawPlayer(sf::RenderWindow& window, const PlayerView& player, const std::string& strength, float y);
     void drawMoveList(sf::RenderWindow& window, const GameView& view, sf::FloatRect area);
     void drawEnd(sf::RenderWindow& window, const GameView& view, sf::Vector2f mouse);
 

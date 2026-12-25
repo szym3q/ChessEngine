@@ -23,8 +23,6 @@
 #endif
 
 const int INFINITY_SCORE = 1000000;
-const int MATE_SCORE = 99999; // minus the number of moves by either side until mate, so sooner is better
-const int MATE_BOUND = 90000; // anything beyond this is a forced mate, not an evaluation
 
 std::atomic<bool> stopSearch(false);
 int softTimeLimitMs = 0;
@@ -872,7 +870,7 @@ std::vector<AnalyzedMove> getTopMoves(GameState state, int targetDepth, int exac
         const int score = best[0].score; 
         
         std::string pvLine = "";
-        for (size_t i = 0; i < best.size() && i < 3 && static_cast<int>(i) < exactMoves; i++)
+        for (size_t i = 0; i < best.size() && i < MAX_LINES && static_cast<int>(i) < exactMoves; i++)
             best[i].line = getLine(state, best[i].move, depth);
         for (const auto& m : best[0].line) pvLine += moveToStr(m) + " ";
 

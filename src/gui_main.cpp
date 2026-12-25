@@ -160,7 +160,8 @@ public:
         v.lines = lines;
         for (Side side : {WHITE, BLACK}) {
             PlayerView& p = v.players[side];
-            p.name = side == computer ? std::string("Computer - ") + LEVELS[settings.level].name : "You";
+            p.isComputer = side == computer;
+            p.name = p.isComputer ? std::string("Computer - ") + LEVELS[settings.level].name : "You";
             p.showClock = timed();
             p.timeLeftMs = static_cast<int>(timeLeft[side]);
             p.active = end == GameEnd::None && state().sideToMove == side;
@@ -183,7 +184,7 @@ private:
     std::mt19937 rng{std::random_device{}()};
 
     float evaluation = 0;
-    std::vector<std::string> lines;
+    std::vector<AnalysisLine> lines;
     int depthReached = 0;
 
     void positionChanged() {
@@ -243,10 +244,22 @@ private:
         depthReached = searchDepth;
         for (int i = 0; i < std::min(ANALYSIS_LINES, static_cast<int>(found.size())); i++) {
             const int score = state().sideToMove == WHITE ? found[i].score : -found[i].score; // for White
-            const bool mate = std::abs(score) > 90000;
+            const bool mate = std::abs(score) > MATE_BOUND;
             if (i == 0) evaluation = mate ? (score > 0 ? 10.0f : -10.0f) : score / 100.0f;
-            const std::string words = mate ? (score > 0 ? "White mates" : "Black mates") : (score > 0 ? "+" : "") + formatEval(score / 100.0f);
-            lines.push_back(words + "   " + moveToNotation(state(), found[i].move));
+            const std::string sign = score > 0 ? "+" : "";
+            // M3: mate in 3 moves, with a minus if it's Black who mates
+            AnalysisLine line{mate ? (score > 0 ? "+M" : "-M") + std::to_string((MATE_SCORE - std::abs(score) + 1) / 2) : sign + formatEval(score / 100.0f), {}};
+            GameState position = state();
+            const std::vector<Move> steps = found[i].line.empty() ? std::vector<Move>{found[i].move} : found[i].line;
+            for (size_t k = 0; k < steps.size(); k++) {
+                // Numbered like the move list
+                const int halfMove = current + static_cast<int>(k) + (positions[0].sideToMove == BLACK);
+                const std::string number = std::to_string(halfMove / 2 + 1);
+                const std::string prefix = halfMove % 2 == 0 ? number + ". " : k == 0 ? number + "... " : "";
+                line.moves.push_back(prefix + moveToNotation(position, steps[k]));
+                makeMove(position, steps[k]);
+            }
+            lines.push_back(line);
         }
     }
 

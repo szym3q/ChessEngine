@@ -27,6 +27,10 @@ const int MAX_HISTORY = 1024;
 extern uint64_t gameHistory[MAX_HISTORY];
 extern int gamePly;
 
+const int MATE_SCORE = 99999; // minus the number of moves by either side until mate, so sooner is better
+const int MATE_BOUND = 90000; // anything beyond this is a forced mate, not an evaluation
+
+const size_t MAX_LINES = 4; // how many of the best moves come with a line
 struct AnalyzedMove {
     Move move;
     int score;

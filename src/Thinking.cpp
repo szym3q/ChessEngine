@@ -6,11 +6,11 @@
 #include <thread>
 
 const Level LEVELS[LEVEL_COUNT] = {
-    {"Beginner", "Looks one half-move ahead and often picks a weak one", {1, 1000, 0}, 400, false},
-    {"Easy", "Looks one half-move ahead and sometimes picks a weak one", {1, 1000, 0}, 130, false},
-    {"Medium", "Looks 3 half-moves ahead, with small slips", {3, 1000, 0}, 35, false},
-    {"Hard", "Looks 7 half-moves ahead and plays its best move", {7, 1000, 0}, 0, false},
-    {"Full power", "Looks as far ahead as the time and threads allow", {}, 0, true},
+    {"Beginner", "Looks one half-move ahead and often picks a weak one", {1, 1000, 0}, 400, false, "under 500 Elo"},
+    {"Easy", "Looks one half-move ahead and sometimes picks a weak one", {1, 1000, 0}, 130, false, "under 500 Elo"},
+    {"Medium", "Looks 3 half-moves ahead, with small slips", {3, 1000, 0}, 35, false, "~1300 Elo"},
+    {"Hard", "Looks 7 half-moves ahead and plays its best move", {7, 1000, 0}, 0, false, "~2300 Elo"},
+    {"Full power", "Looks as far ahead as the time and threads allow", {}, 0, true, ""},
 };
 
 SearchLimits planClock(int leftMs, int incrementMs, int movesToGo) {
@@ -56,6 +56,14 @@ std::vector<AnalyzedMove> think(const GameState& state, const SearchLimits& limi
         moves = getTopMoves(state, 1, exactMoves);
     }
     return moves;
+}
+
+int fullPowerElo(int msPerMove, int threads) {
+    // Measured with one thread: 2830 at 1 s per move and 2600 at about 0.15 s. What more time and
+    // more threads add is a careful guess
+    const double doublings = std::log2(msPerMove / 1000.0);
+    const double elo = 2830 + (doublings < 0 ? 84 : 50) * doublings + 35 * std::log2(threads);
+    return std::min(3200, static_cast<int>(std::lround(elo / 50)) * 50); // Stockfish's scale ends there
 }
 
 int exactMovesFor(const Level& level) {

@@ -25,9 +25,13 @@ struct Level {
     SearchLimits limits;
     int spread;     // how many centipawns worse a move can be and still be tempting (0 = always the best)
     bool fullPower; // uses the thinking time and threads the player allows, instead of the limits here
+    const char* strength; // roughly, measured against Stockfish limited to a rating (Full power: see fullPowerElo)
 };
 const int LEVEL_COUNT = 5;
 extern const Level LEVELS[LEVEL_COUNT];
+
+// Roughly how strong Full power is on Stockfish's scale, thinking this long per move
+int fullPowerElo(int msPerMove, int threads);
 
 // How many moves need exact scores for chooseMove at this level
 int exactMovesFor(const Level& level);

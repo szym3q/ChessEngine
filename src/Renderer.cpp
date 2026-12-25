@@ -38,6 +38,18 @@ void Renderer::text(sf::RenderWindow& window, const std::string& string, float x
     window.draw(t);
 }
 
+void Renderer::words(sf::RenderWindow& window, const std::vector<std::string>& list, sf::FloatRect area, float rowHeight, int size) {
+    const float space = size * 0.35f;
+    float x = area.left, y = area.top + rowHeight / 2;
+    for (size_t i = 0; i < list.size(); i++) {
+        const float width = sf::Text(list[i], font, size).getLocalBounds().width;
+        if (x > area.left && x + width > area.left + area.width) { x = area.left; y += rowHeight; }
+        if (y > area.top + area.height) return;
+        text(window, list[i], x, y, size, i == 0 ? TEXT : DIM);
+        x += width + space;
+    }
+}
+
 void Renderer::box(sf::RenderWindow& window, sf::FloatRect area, sf::Color color) {
     sf::RectangleShape shape({area.width, area.height});
     shape.setPosition(area.left, area.top);
@@ -89,6 +101,15 @@ static std::string formatClock(int ms) {
     return s;
 }
 
+// How strong the computer is with these settings, in words
+static std::string strengthText(const Settings& s, bool analysis) {
+    const Level& level = LEVELS[s.level];
+    if (!analysis && !level.fullPower) return level.strength;
+    // With a clock, count on a game of 40 moves
+    const bool clock = s.useClock && !analysis;
+    return "~" + std::to_string(fullPowerElo(clock ? s.minutes * 60000 / 40 + s.increment * 750 : s.moveTimeMs, s.threads)) + " Elo";
+}
+
 // --- NEW GAME SCREEN ---
 void Renderer::drawSetup(sf::RenderWindow& window, const Settings& s, const std::string& message, sf::Vector2f mouse) {
     buttons.clear();
@@ -114,6 +135,7 @@ void Renderer::drawSetup(sf::RenderWindow& window, const Settings& s, const std:
     for (const auto& l : LEVELS) names.push_back(l.name);
     choices(names, 205, 144, Action::PickLevel, s.level);
     hint(level.description, X, 272);
+    text(window, strengthText(s, false), X + 760, 272, 18, YELLOW, Align::Right);
 
     label("Clock", 305);
     std::vector<std::string> clocks;
@@ -193,11 +215,12 @@ void Renderer::drawBoard(sf::RenderWindow& window, const GameView& view) {
     }
 }
 
-void Renderer::drawPlayer(sf::RenderWindow& window, const PlayerView& player, float y) {
+void Renderer::drawPlayer(sf::RenderWindow& window, const PlayerView& player, const std::string& strength, float y) {
     const sf::FloatRect area(BOARD + 14, y, WIDTH - BOARD - 28, 56);
     box(window, area, PANEL);
     if (player.active) box(window, {area.left, y, 5, area.height}, GREEN);
-    text(window, player.name, area.left + 18, y + 28, 20, player.active ? TEXT : DIM);
+    text(window, player.name, area.left + 18, strength.empty() ? y + 28 : y + 20, 20, player.active ? TEXT : DIM);
+    if (!strength.empty()) text(window, strength, area.left + 18, y + 42, 15, DIM);
     if (!player.showClock) return;
     const bool low = player.timeLeftMs < 20000;
     const sf::FloatRect clock(area.left + area.width - 128, y + 6, 122, 44);
@@ -237,22 +260,29 @@ void Renderer::drawPanel(sf::RenderWindow& window, const GameView& view, sf::Vec
 
     if (view.analysis) {
         // Evaluation bar, with White's share at White's side of the board
-        const sf::FloatRect bar(X, 14, 18, 206);
+        const sf::FloatRect bar(X, 14, 18, 310);
         const float white = bar.height * (0.5f + std::clamp(view.evaluation, -8.0f, 8.0f) / 16);
         box(window, bar, sf::Color(20, 20, 20));
         box(window, {bar.left, view.flipped ? bar.top : bar.top + bar.height - white, bar.width, white}, sf::Color(230, 230, 230));
-        box(window, {X + 28, 14, W - 28, 206}, PANEL);
+        box(window, {X + 28, 14, W - 28, 310}, PANEL);
         text(window, "Best moves", X + 44, 36, 20, TEXT);
-        for (size_t i = 0; i < view.lines.size(); i++) text(window, view.lines[i], X + 44, 70 + i * 28, 18, i == 0 ? TEXT : DIM);
-        text(window, view.status, X + 44, 200, 16, DIM);
-        listTop = 230;
+        for (size_t i = 0; i < view.lines.size(); i++) {
+            const float y = 58 + i * 58;
+            text(window, view.lines[i].score, X + 44, y + 11, 18, i == 0 ? TEXT : DIM);
+            words(window, view.lines[i].moves, {X + 108, y, W - 120, 44}, 22, 16);
+        }
+        text(window, view.status, X + 44, 306, 16, DIM);
+        text(window, strengthText(s, true), X + W - 14, 306, 16, YELLOW, Align::Right);
+        listTop = 334;
     } else {
         const int top = view.flipped ? 0 : 1; // whose pieces are at the top
-        drawPlayer(window, view.players[top], 14);
-        drawPlayer(window, view.players[top ^ 1], 730);
+        for (int side : {top, top ^ 1}) {
+            const PlayerView& player = view.players[side];
+            drawPlayer(window, player, player.isComputer ? strengthText(s, false) : "", side == top ? 14 : 730);
+        }
         text(window, view.status, X + 4, 474, 18, view.end == GameEnd::None ? DIM : YELLOW);
     }
-    const float listBottom = view.analysis ? 480 : 454;
+    const float listBottom = view.analysis ? 540 : 454;
     drawMoveList(window, view, {X, listTop, W, listBottom - listTop});
 
     // Settings that can change during the game

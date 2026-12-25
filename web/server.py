@@ -27,7 +27,7 @@ ENGINE = ROOT / "build" / "ChessEngine"
 MOVE_RE = re.compile(r"[a-h][1-8][a-h][1-8][qrbn]?")
 MAX_MOVES = 900  # just a sanity limit on requests
 
-SHOWN_LINES = 3  # best lines sent to the browser; the engine prints at most 3
+SHOWN_LINES = 3  # best lines sent to the browser
 ALL_MOVES = 256  # more than any position has
 # "spread" is how many centipawns worse a move can be and still be tempting.
 LEVELS = {
@@ -206,7 +206,7 @@ def search(engine, moves, level, clock, client, threads):
     if not ranked:
         raise EngineError("engine found no move")
     move, score = choose(ranked, settings["spread"])
-    return move, {**info, "score": score, "lines": best_lines}
+    return move, {**info, "score": score, "lines": best_lines[:SHOWN_LINES]}
 
 
 class Handler(BaseHTTPRequestHandler):
