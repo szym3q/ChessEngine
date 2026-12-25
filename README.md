@@ -1,8 +1,8 @@
-# Chess Engin
+# Chess Engine
 
 A high-performance, UCI-compliant chess engine written entirely in C++ from scratch. 
 
-Currently estimated at **~2000 Elo**, this engine is capable of going toe-to-toe with National Master-level opponents. It uses a highly optimized bitboard architecture, advanced search heuristics, and a dynamic evaluation function to calculate millions of positions per second.
+It plays at about **2650 Elo** on Stockfish's scale: that is the result of 300 fast games (5 seconds + 0.05 per move, one thread) against Stockfish limited to 2600, 2700 and 2800. Ratings of human players use a different scale. The engine uses a highly optimized bitboard architecture, advanced search heuristics, and a dynamic evaluation function to calculate millions of positions per second.
 
 ## Features
 
@@ -18,28 +18,34 @@ Currently estimated at **~2000 Elo**, this engine is capable of going toe-to-toe
 * **Transposition Table (TT):** A massive memory hash table that stores previously evaluated positions, preventing duplicate calculations.
 * **Quiescence Search (QS):** Resolves explosive tactical positions (captures and promotions) at the end of the main search to prevent the Horizon Effect.
 * **Late Move Reductions (LMR):** Aggressively reduces the search depth for moves deemed unlikely to be good, saving time for critical lines.
-* **Check Extensions:** Dynamically extends the search depth when the King is in check to find forced mates and complex evasions.
+* **Check Extensions:** Looks one level deeper after a check that doesn't just give material away, to find forced mates and complex evasions.
+* **Pruning Near the End of a Line:** Skips quiet moves that come late or can't catch up anymore, and moves that lose too much material.
+* **Aspiration Windows:** Starts each depth expecting a score close to the last one, and widens the window only if that's wrong.
 * **Strict Draw Detection:** Accurately tracks the true game history to detect and force (or avoid) 3-fold repetitions.
 
 ### Move Ordering Heuristics
 * **Hash Moves:** Instantly searches the best move found in previous iterations from the TT.
 * **MVV-LVA (Most Valuable Victim - Least Valuable Attacker):** Orders captures efficiently (e.g., Pawn takes Queen is searched first).
 * **Killer Move Heuristic:** Remembers quiet moves that caused beta-cutoffs and searches them early.
-* **History Heuristic:** Dynamically tracks the historical success of quiet moves across the entire search tree.
+* **History Heuristic:** Tracks which quiet moves worked and which didn't, by themselves and as a reply to the moves before.
+* **Losing Captures Last:** Captures that lose material (by static exchange evaluation) come after the quiet moves.
 
 ### Static Evaluation
 * **Tapered Evaluation:** A seamless, linear interpolation between the Middlegame and Endgame phases. Pawns are pushed to promote, and the King becomes an active fighting piece as the board empties.
 * **Piece-Square Tables (PSTs):** Encourages active piece placement and center control.
 * **Pawn Structure Evaluation:** Penalizes doubled and isolated pawns.
-* **King Safety:** Creates a dynamic "King Ring" to heavily penalize the engine if enemy pieces swarm its King in the middlegame.
+* **Passed Pawns:** Rewards them by how far they are, whether something blocks them and how close both kings stand.
+* **King Safety:** Counts attacks on the squares around the King, safe checks, the pawns in front of it and enemy pawns coming at it.
+* **Threats:** Rewards attacking pieces that are worth more or aren't defended.
 * **Mobility Scoring:** Calculates safe squares for Knights and sliding pieces, ensuring minor pieces fight for active outposts.
+* **Tuned on Its Own Games:** `tools/selfplay` lets the engine play itself, and `tools/tune` finds the values that best predict the results of millions of those positions.
 
 ## Building the Engine
 
 This project uses CMake for building. 
 
 **Prerequisites:**
-* C++17 compiler (GCC, Clang, or MSVC)
+* C++20 compiler (GCC, Clang, or MSVC)
 * CMake (3.10 or higher)
 
 **Build Instructions (Linux/macOS):**
