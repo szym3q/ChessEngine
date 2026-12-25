@@ -9,7 +9,7 @@ const Level LEVELS[LEVEL_COUNT] = {
     {"Beginner", "Looks one half-move ahead and often picks a weak one", {1, 1000, 0}, 400, false},
     {"Easy", "Looks one half-move ahead and sometimes picks a weak one", {1, 1000, 0}, 130, false},
     {"Medium", "Looks 3 half-moves ahead, with small slips", {3, 1000, 0}, 35, false},
-    {"Hard", "Looks 6 half-moves ahead and plays its best move", {6, 1000, 0}, 0, false},
+    {"Hard", "Looks 7 half-moves ahead and plays its best move", {7, 1000, 0}, 0, false},
     {"Full power", "Looks as far ahead as the time and threads allow", {}, 0, true},
 };
 

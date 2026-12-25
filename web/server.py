@@ -34,7 +34,7 @@ LEVELS = {
     "beginner": {"go": "go depth 1 movetime 1000", "spread": 400},
     "easy": {"go": "go depth 1 movetime 1000", "spread": 130},
     "medium": {"go": "go depth 3 movetime 1000", "spread": 35},
-    "hard": {"go": "go depth 6 movetime 1000", "spread": 0},
+    "hard": {"go": "go depth 7 movetime 1000", "spread": 0},
     "max": {"go": "go movetime 2500", "spread": 0},
 }
 

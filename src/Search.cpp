@@ -11,6 +11,7 @@
 #include <random>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -65,10 +66,10 @@ enum TTFlag { HASH_EXACT, HASH_ALPHA, HASH_BETA };
 const Move NO_MOVE = Move{static_cast<Square>(-1), static_cast<Square>(-1), '.', '.', '.'};
 
 struct TTEntry {
-    int score;
-    int depth;
-    TTFlag flag;
-    Move bestMove;
+    int score = 0;
+    int depth = 0;
+    TTFlag flag = HASH_EXACT;
+    Move bestMove = NO_MOVE;
 };
 
 // The table is shared by all search threads, without locks because those would be far too slow. An entry
@@ -179,14 +180,29 @@ public:
     std::vector<AnalyzedMove> searchRoot(const GameState& state, int depth, int exactMoves, const std::vector<AnalyzedMove>& previous);
 
 private:
-    Move killerMoves[64][2]; // quiet moves that caused a cutoff, by remaining depth
-    int history[64][64];     // how often a quiet move caused a cutoff [from][to]
+    static constexpr int MAX_KILLER_PLY = 128;
+    Move killerMoves[MAX_KILLER_PLY][2]; // the last quiet moves that caused a cutoff at each ply
+
+    // How well quiet moves did: up when they cause a cutoff, down when another move had to do it.
+    // By color, from and to, and by piece and target square after a certain move one or two plies earlier
+    static constexpr int HISTORY_LIMIT = 8192;
+    int16_t history[2][64][64];
+    int16_t replyHistory[2][12][64][12][64];
+    struct MadeMove { int piece = -1, to = 0; }; // piece -1: none, or a null move
+    MadeMove madeMoves[MAX_HISTORY + 8]; // the way to the current position. madeMoves[ply + 2] is made at this ply
+
+    struct KnownEvaluation { uint64_t hash = 0; int score = 0; };
+    KnownEvaluation evaluations[16384]; // of recent positions, because many come up again
+
     uint64_t searchStack[MAX_HISTORY]; // positions on the way to the current one, starting with the game's
     int searchPly = 0;
 
     bool stopped() const { return stopSearch.load(std::memory_order_relaxed) || giveUp.load(std::memory_order_relaxed); }
     void countNode() { nodes.store(nodes.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed); }
-    int scoreMove(const Move& move, const Move& ttMove, int depth) const;
+    int evaluate(const GameState& state);
+    int quietScore(const Move& move, int ply) const;
+    void learnQuiet(const Move& move, int ply, int bonus);
+    int scoreMove(const Move& move, const Move& ttMove, int ply) const;
     int quiescenceSearch(GameState& state, int alpha, int beta, int ply);
     int search(GameState& state, int depth, int alpha, int beta, bool allowNullMove = true);
 };
@@ -204,14 +220,15 @@ void setThreads(int count) {
 
 void Worker::forget() {
     for (auto& pair : killerMoves) pair[0] = pair[1] = NO_MOVE;
-    for (auto& row : history) for (int& value : row) value = 0;
+    std::memset(history, 0, sizeof history);
+    std::memset(replyHistory, 0, sizeof replyHistory);
 }
 
 void Worker::startSearch() {
     nodes = 0;
     depth = 0;
-    // What worked in earlier searches still helps, but newer results should count more
-    for (auto& row : history) for (int& value : row) value /= 2;
+    // The history of earlier searches still helps, but killers belong to a ply and those have shifted
+    for (auto& pair : killerMoves) pair[0] = pair[1] = NO_MOVE;
     searchPly = gamePly;
     for (int i = 0; i < gamePly; i++) searchStack[i] = gameHistory[i];
 }
@@ -285,25 +302,54 @@ int exchangeValue(const Board& b, const Move& move) {
     return gain[0];
 }
 
-int Worker::scoreMove(const Move& move, const Move& ttMove, int depth) const {
-    if (move.from == ttMove.from && move.to == ttMove.to && move.promotion == ttMove.promotion) {
-        return 1000000; 
+static bool isSameMove(const Move& a, const Move& b) { return a.from == b.from && a.to == b.to && a.promotion == b.promotion; }
+
+int Worker::evaluate(const GameState& state) {
+    KnownEvaluation& known = evaluations[state.hash % 16384];
+    if (known.hash != state.hash) known = {state.hash, Evaluation::evaluate(state)};
+    return known.score;
+}
+
+int Worker::quietScore(const Move& move, int ply) const {
+    const int piece = pieceIndex(move.piece);
+    int score = history[piece >= 6][move.from][move.to];
+    for (int back : {1, 2}) {
+        const MadeMove& before = madeMoves[ply + 2 - back];
+        if (before.piece >= 0) score += replyHistory[back - 1][before.piece][before.to][piece][move.to];
     }
-    
+    return score;
+}
+
+void Worker::learnQuiet(const Move& move, int ply, int bonus) {
+    // The closer to the limit, the smaller the steps, so it never gets past it and old results fade
+    auto learn = [bonus](int16_t& value) { value += bonus - value * std::abs(bonus) / HISTORY_LIMIT; };
+    const int piece = pieceIndex(move.piece);
+    learn(history[piece >= 6][move.from][move.to]);
+    for (int back : {1, 2}) {
+        const MadeMove& before = madeMoves[ply + 2 - back];
+        if (before.piece >= 0) learn(replyHistory[back - 1][before.piece][before.to][piece][move.to]);
+    }
+}
+
+// From best to worst: the table's move, captures, killers, other quiet moves. Losing captures start with the
+// other captures, but search() moves them to the end
+const int CAPTURE_SCORE = 100000;
+const int LOSING_CAPTURE_SCORE = -100000;
+
+int Worker::scoreMove(const Move& move, const Move& ttMove, int ply) const {
+    if (isSameMove(move, ttMove)) return 1000000;
+
     int score = 0;
     if (move.captured != '.' && move.captured != 'c' && move.captured != 'e') {
-        score = 100000 + 10 * getPieceValue(move.captured) - getPieceValue(move.piece); 
+        score = CAPTURE_SCORE + 10 * getPieceValue(move.captured) - getPieceValue(move.piece); 
     } else if (move.captured == 'e') {
-        score = 100000 + 10 * 100 - 100; 
+        score = CAPTURE_SCORE + 10 * 100 - 100; 
     } else {
-        if (depth >= 0 && depth < 64) {
-            if (move.from == killerMoves[depth][0].from && move.to == killerMoves[depth][0].to) {
-                return 90000; 
-            } else if (move.from == killerMoves[depth][1].from && move.to == killerMoves[depth][1].to) {
-                return 80000; 
-            }
+        if (ply < MAX_KILLER_PLY) {
+            if (move.from == killerMoves[ply][0].from && move.to == killerMoves[ply][0].to) return 90000;
+            if (move.from == killerMoves[ply][1].from && move.to == killerMoves[ply][1].to) return 80000;
         }
-        score += std::min(history[move.from][move.to], 50000);
+        score += quietScore(move, ply);
     }
     if (move.promotion != '.') score += getPieceValue(move.promotion);
     
@@ -338,6 +384,21 @@ public:
         std::swap(keys[picked], keys[best]);
         return &moves[picked++];
     }
+    int lastScore() const { return keys[picked - 1] >> 8; }
+    // Puts the move just handed out back with another score, to come up again later
+    void putBack(int score) {
+        picked--;
+        keys[picked] = score * 256 + (keys[picked] & 255);
+    }
+    void dropQuiets() {
+        int kept = picked;
+        for (int i = picked; i < count; i++) {
+            if (moves[i].captured == '.' && moves[i].promotion == '.') continue;
+            moves[kept] = moves[i];
+            keys[kept++] = keys[i];
+        }
+        count = kept;
+    }
 
 private:
     Move moves[256];
@@ -346,16 +407,39 @@ private:
     int picked = 0;
 };
 
-// FAIL-SOFT QUIESCENCE SEARCH 
+// The table knows nothing about the game so far. Right after our own move, look at the replies
+// instead of trusting it, or the opponent could repeat a position for the third time unnoticed.
+// The same goes for the 50-move rule when it gets close
+static bool canTrustTable(const GameState& state, int ply) { return ply > 1 && state.halfmoveClock < 90; }
+
+// Does the table's score settle whether this position is above beta or below alpha?
+static bool isCutoff(const TTEntry& entry, int alpha, int beta) {
+    return entry.flag == HASH_EXACT || (entry.flag == HASH_ALPHA && entry.score <= alpha) || (entry.flag == HASH_BETA && entry.score >= beta);
+}
+
+static TTFlag tableFlag(int score, int alphaOrig, int beta) {
+    return score <= alphaOrig ? HASH_ALPHA : score >= beta ? HASH_BETA : HASH_EXACT;
+}
+
+// FAIL-SOFT QUIESCENCE SEARCH
 int Worker::quiescenceSearch(GameState& state, int alpha, int beta, int ply) {
     countNode();
     if (stopped()) return 0;
 
+    const int alphaOrig = alpha;
+    Move bestMove = NO_MOVE;
+    TTEntry tte;
+    const bool inTable = tt.find(state.hash, tte);
+    if (inTable) {
+        tte.score = mateFromStart(tte.score, ply);
+        if (canTrustTable(state, ply) && isCutoff(tte, alpha, beta)) return tte.score;
+    }
+
     bool inCheck = isKingInCheck(state);
-    int bestScore = -INFINITY_SCORE; // Track true score 
+    int bestScore = -INFINITY_SCORE; // Track true score
 
     if (!inCheck) {
-        bestScore = Evaluation::evaluate(state);
+        bestScore = evaluate(state);
         if (bestScore >= beta) return bestScore;
         if (alpha < bestScore) alpha = bestScore;
     }
@@ -363,7 +447,7 @@ int Worker::quiescenceSearch(GameState& state, int alpha, int beta, int ply) {
     // In check every move counts, otherwise only captures and promotions
     MovePicker picker;
     for (const auto& m : inCheck ? MoveGen::generateMoves(state) : MoveGen::generateCaptures(state))
-        picker.add(m, scoreMove(m, NO_MOVE, 0));
+        picker.add(m, scoreMove(m, inTable ? tte.bestMove : NO_MOVE, ply));
 
     int legalMoves = 0;
     const int standPat = bestScore;
@@ -387,12 +471,18 @@ int Worker::quiescenceSearch(GameState& state, int alpha, int beta, int ply) {
             if (stopped()) return 0; 
             
             if (score > bestScore) bestScore = score;
-            if (score > alpha) alpha = score;
+            if (score > alpha) {
+                alpha = score;
+                bestMove = m;
+            }
             if (alpha >= beta) break;
         }
     }
     
     if (inCheck && legalMoves == 0) return -MATE_SCORE + ply;
+    // Worth remembering if a move raised the score, but not in place of a real search
+    if (bestMove.from != NO_MOVE.from && !(inTable && tte.depth > 0))
+        tt.store(state.hash, {mateFromHere(bestScore, ply), 0, tableFlag(bestScore, alphaOrig, beta), bestMove});
     return bestScore;
 }
 
@@ -403,12 +493,15 @@ static bool hasPieces(const GameState& state) {
                                        : (b.blackKnights | b.blackBishops | b.blackRooks | b.blackQueens);
 }
 
-// How many levels less to search a late quiet move: more the later it comes and the deeper the search is
+// Up to this depth, moves and positions that look hopeless are skipped without a real search
+const int PRUNING_DEPTH = 6;
+
+// How many levels less to search a late move: more the later it comes and the deeper the search is
 static const auto lateMoveReductions = [] {
     std::array<std::array<int, 64>, 64> table{};
     for (int depth = 1; depth < 64; depth++)
         for (int moveNumber = 1; moveNumber < 64; moveNumber++)
-            table[depth][moveNumber] = static_cast<int>(0.75 + std::log(depth) * std::log(moveNumber) / 2.25);
+            table[depth][moveNumber] = static_cast<int>(0.75 + std::log(depth) * std::log(moveNumber) / 1.9);
     return table;
 }();
 
@@ -444,18 +537,12 @@ int Worker::search(GameState& state, int depth, int alpha, int beta, bool allowN
     TTEntry tte;
     Move ttBestMove = NO_MOVE;
     
-    if (tt.find(hash, tte)) {
-        ttBestMove = tte.bestMove; 
+    const bool inTable = tt.find(hash, tte);
+    if (inTable) {
+        ttBestMove = tte.bestMove;
         tte.score = mateFromStart(tte.score, ply);
-        // The table knows nothing about the game so far. Right after our own move, look at the replies
-        // instead of trusting it, or the opponent could repeat a position for the third time unnoticed.
-        // The same goes for the 50-move rule when it gets close
-        if (tte.depth >= depth && ply > 1 && state.halfmoveClock < 90) {
-            if (tte.flag == HASH_EXACT) return tte.score;
-            // Return true tte.score instead (flattening to alpha/beta was giving some bad results)
-            if (tte.flag == HASH_ALPHA && tte.score <= alpha) return tte.score;
-            if (tte.flag == HASH_BETA && tte.score >= beta) return tte.score;
-        }
+        // Return true tte.score (flattening to alpha/beta was giving some bad results)
+        if (tte.depth >= depth && canTrustTable(state, ply) && isCutoff(tte, alpha, beta)) return tte.score;
     }
 
     if (depth <= 0) return quiescenceSearch(state, alpha, beta, ply);
@@ -465,28 +552,43 @@ int Worker::search(GameState& state, int depth, int alpha, int beta, bool allowN
     // With a null window the only question is whether this position beats beta, not its exact score
     const bool isNullWindow = beta - alpha == 1;
 
-    // Reverse futility: so far ahead this close to the end that the opponent can't make up for it
-    if (isNullWindow && depth <= 6 && !inCheck && std::abs(beta) < MATE_BOUND && hasPieces(state)) {
-        int staticEval = Evaluation::evaluate(state);
-        if (staticEval - 80 * depth >= beta) return staticEval;
+    MadeMove& madeMove = madeMoves[ply + 2];
+    madeMove.piece = -1;
+
+    // How good it looks without searching. The table's score is better if it says which way the evaluation is off
+    int staticEval = 0;
+    if (!inCheck) {
+        staticEval = evaluate(state);
+        if (inTable && std::abs(tte.score) < MATE_BOUND && (tte.flag == HASH_EXACT || (tte.flag == HASH_BETA) == (tte.score > staticEval)))
+            staticEval = tte.score;
     }
+
+    // Without a move from the table to try first, searching is slow. Do it one level less deep: next time there is one
+    if (depth >= 4 && !inTable) depth--;
+
+    // Reverse futility: so far ahead this close to the end that the opponent can't make up for it
+    if (isNullWindow && depth <= PRUNING_DEPTH && !inCheck && std::abs(beta) < MATE_BOUND && hasPieces(state) && staticEval - 60 * depth >= beta)
+        return staticEval;
 
     // Null move: if even passing is good enough, a real move will be too. That's not true when every
     // move makes things worse (zugzwang), which mostly happens with only king and pawns.
-    if (allowNullMove && depth >= 3 && !inCheck && hasPieces(state)) {
+    if (allowNullMove && isNullWindow && depth >= 3 && !inCheck && staticEval >= beta && std::abs(beta) < MATE_BOUND && hasPieces(state)) {
         GameState nullState = state;
         nullState.sideToMove = (state.sideToMove == WHITE) ? BLACK : WHITE;
         nullState.enPassantSquare = -1; 
         nullState.hash ^= sideKey ^ enPassantKey(state);
-        int nullScore = -search(nullState, depth - 3, -beta, -beta + 1, false);
+        const int nullDepth = depth - 4 - depth / 4 - std::min((staticEval - beta) / 200, 3);
+        int nullScore = -search(nullState, nullDepth, -beta, -beta + 1, false);
         if (stopped()) return 0; 
         // A mate found after passing isn't proven, so don't pass that score on
         if (nullScore >= beta) return nullScore < MATE_BOUND ? nullScore : beta;
     }
 
     MovePicker picker;
-    for (const auto& m : MoveGen::generateMoves(state)) picker.add(m, scoreMove(m, ttBestMove, depth));
+    for (const auto& m : MoveGen::generateMoves(state)) picker.add(m, scoreMove(m, ttBestMove, ply));
 
+    Move quietsTried[64]; // without a cutoff
+    int quietCount = 0;
     int maxScore = -INFINITY_SCORE;
     int legalMoves = 0;
     int movesSearched = 0; // place of the current move in the order, starting with 1
@@ -502,9 +604,35 @@ int Worker::search(GameState& state, int depth, int alpha, int beta, bool allowN
         const bool isSecondTry = !next;
         if (isSecondTry && putOffDone == putOffCount) break;
         const Move m = isSecondTry ? putOff[putOffDone].move : *next;
+        const bool isQuiet = (m.captured == '.' && m.promotion == '.');
+        const bool isCapture = (m.captured != '.' && m.captured != 'c' && m.captured != 'e');
+        const bool canLose = isCapture && getPieceValue(m.piece) > getPieceValue(m.captured);
+
+        // Captures that lose material come last. Working that out is slow, so only do it when it's their turn
+        if (!isSecondTry && canLose && picker.lastScore() > 0 && !isSameMove(m, ttBestMove) && exchangeValue(state.board, m) < 0) {
+            picker.putBack(LOSING_CAPTURE_SCORE + picker.lastScore() - CAPTURE_SCORE);
+            continue;
+        }
+        const bool isLosingCapture = !isSecondTry && picker.lastScore() < 0 && isCapture;
+
+        // Close to the end, skip moves that are very unlikely to help, once there's a move that doesn't get mated
+        const bool canSkip = !isSecondTry && depth <= PRUNING_DEPTH && legalMoves > 0 && maxScore > -MATE_BOUND && !inCheck && hasPieces(state);
+        if (canSkip && isQuiet) {
+            const bool triedEnough = isNullWindow && quietCount >= 3 + depth * depth;
+            const bool tooFarBehind = std::abs(alpha) < MATE_BOUND && staticEval + 100 + 60 * depth <= alpha;
+            if (triedEnough || tooFarBehind) {
+                picker.dropQuiets(); // the same goes for all that are left
+                continue;
+            }
+        }
 
         GameState nextState = state;
         if (makeMove(nextState, m)) {
+            const bool givesCheck = isKingInCheck(nextState);
+            if (canSkip && !givesCheck) { // moves that lose too much material
+                if (isQuiet && exchangeValue(state.board, m) < -50 * depth) { legalMoves++; continue; }
+                if (canLose && m.promotion == '.' && exchangeValue(state.board, m) < -100 * depth) { legalMoves++; continue; }
+            }
             if (isSecondTry) movesSearched = putOff[putOffDone++].number;
             else movesSearched = ++legalMoves;
             if (canPutOff && !isSecondTry && movesSearched > 1 && busy.contains(nextState.hash)) {
@@ -514,21 +642,22 @@ int Worker::search(GameState& state, int depth, int alpha, int beta, bool allowN
             const BusyMark mark(nextState.hash, canPutOff);
             int score;
 
-            bool isQuiet = (m.captured == '.' && m.promotion == '.');
-            bool givesCheck = isKingInCheck(nextState);
-            int extension = givesCheck ? 1 : 0; 
+            madeMove = {pieceIndex(m.piece), m.to};
 
+            // Look one level deeper after a check, unless it just gives something away
+            const int extension = givesCheck && exchangeValue(state.board, m) >= 0 ? 1 : 0;
             const int fullDepth = depth - 1 + extension;
 
             if (movesSearched == 1) {
                 score = -search(nextState, fullDepth, -beta, -alpha);
             } else {
                 // Principal variation search: the first move is probably best, so only ask whether this one
-                // beats it (null window), and look at late quiet moves less deeply
+                // beats it (null window), and look at late moves less deeply
                 int reduction = 0;
-                if (movesSearched >= 4 && depth >= 3 && isQuiet && !inCheck && !givesCheck) {
+                if (movesSearched >= 4 && depth >= 3 && (isQuiet || isLosingCapture) && !inCheck && !givesCheck) {
                     reduction = lateMoveReductions[std::min(depth, 63)][std::min(movesSearched, 63)];
                     if (!isNullWindow) reduction--;
+                    if (isQuiet) reduction -= std::clamp(quietScore(m, ply) / 6000, -2, 2); // less if it often did well
                     reduction = std::clamp(reduction, 1, depth - 2);
                 }
                 score = -search(nextState, fullDepth - reduction, -alpha - 1, -alpha);
@@ -548,15 +677,18 @@ int Worker::search(GameState& state, int depth, int alpha, int beta, bool allowN
             }
             if (alpha < score) alpha = score;
             if (alpha >= beta) {
-                if (isQuiet && depth >= 0 && depth < 64) {
-                    if (killerMoves[depth][0].from != m.from || killerMoves[depth][0].to != m.to) {
-                        killerMoves[depth][1] = killerMoves[depth][0]; 
-                        killerMoves[depth][0] = m;      
+                if (isQuiet) {
+                    if (ply < MAX_KILLER_PLY && (killerMoves[ply][0].from != m.from || killerMoves[ply][0].to != m.to)) {
+                        killerMoves[ply][1] = killerMoves[ply][0];
+                        killerMoves[ply][0] = m;
                     }
-                    history[m.from][m.to] += (depth * depth);
+                    const int bonus = std::min(12 * depth * depth + 60 * depth, 1500);
+                    learnQuiet(m, ply, bonus);
+                    for (int i = 0; i < quietCount; i++) learnQuiet(quietsTried[i], ply, -bonus);
                 }
-                break; 
+                break;
             }
+            if (isQuiet && quietCount < 64) quietsTried[quietCount++] = m;
         }
     }
     
@@ -566,11 +698,9 @@ int Worker::search(GameState& state, int depth, int alpha, int beta, bool allowN
 
     tte.depth = depth;
     tte.score = mateFromHere(maxScore, ply);
-    tte.bestMove = currentBestMove; 
-    
-    if (maxScore <= alphaOrig) tte.flag = HASH_ALPHA;
-    else if (maxScore >= beta) tte.flag = HASH_BETA;
-    else tte.flag = HASH_EXACT;
+    tte.flag = tableFlag(maxScore, alphaOrig, beta);
+    // If every move was too bad, the "best" one says little. Then an older move from the table is a better guess
+    if (tte.flag != HASH_ALPHA || !inTable) tte.bestMove = currentBestMove;
     tt.store(hash, tte);
 
     return maxScore;
@@ -605,7 +735,7 @@ std::vector<Move> getLine(GameState state, const Move& first, int maxLength) {
 std::vector<AnalyzedMove> Worker::searchRoot(const GameState& state, int depth, int exactMoves, const std::vector<AnalyzedMove>& previous) {
     std::vector<std::pair<Move, int>> scoredMoves;
     for (const auto& m : MoveGen::generateMoves(state)) {
-        int score = scoreMove(m, NO_MOVE, depth);
+        int score = scoreMove(m, NO_MOVE, 0);
         for (size_t i = 0; i < previous.size(); i++) {
             if (previous[i].move.from == m.from && previous[i].move.to == m.to) {
                 score += 1000000 - (i * 1000); 
@@ -633,6 +763,26 @@ std::vector<AnalyzedMove> Worker::searchRoot(const GameState& state, int depth, 
                 continue;
             }
             const BusyMark mark(nextState.hash, canPutOff);
+            madeMoves[2] = {pieceIndex(scoredMove.first.piece), scoredMove.first.to};
+
+            // The best score rarely changes much from one depth to the next. Searching for it in a narrow
+            // window is faster, even though the window has to be widened now and then
+            if (i == 0 && exactMoves == 1 && depth >= 5 && !previous.empty() && std::abs(previous[0].score) < MATE_BOUND) {
+                const int expected = previous[0].score;
+                int below = 20, above = 20, score;
+                while (true) {
+                    const int low = std::max(expected - below, -INFINITY_SCORE), high = std::min(expected + above, INFINITY_SCORE);
+                    score = -search(nextState, depth - 1, -high, -low);
+                    if (stopped()) return {};
+                    if (score <= low && low > -INFINITY_SCORE) below = below > 300 ? 2 * INFINITY_SCORE : below * 3;
+                    else if (score >= high && high < INFINITY_SCORE) above = above > 300 ? 2 * INFINITY_SCORE : above * 3;
+                    else break;
+                }
+                bestScores.push_back(score);
+                analyzed.push_back({scoredMove.first, score, toAlgebraic(scoredMove.first, scoredMove.first.piece)});
+                continue;
+            }
+
             // A move that can't get into the top exactMoves only has to be proven worse than them.
             // Until that many moves have a score, every move gets a full window.
             bool topIsFull = static_cast<int>(bestScores.size()) == exactMoves;
