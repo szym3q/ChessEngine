@@ -11,7 +11,7 @@
 enum class Action {
     None,
     // New game screen
-    PickColor, PickLevel, StepMoveTime, StepThreads, PickClock, StepMinutes, StepIncrement,
+    PickColor, PickLevel, StepMoveTime, StepThreads, StepMemory, PickClock, StepMinutes, StepIncrement,
     StartGame, StartAnalysis, LoadPosition,
     // During a game (the steppers above work there too)
     StepLevel, Undo, Redo, Flip, TogglePause, OpenMenu, PlayAgain, HideResult,
@@ -30,6 +30,7 @@ struct Settings {
     int moveTimeMs = 2500;
     int threads = 1;
     int maxThreads = 1;
+    int memoryMb = 256; // for positions the engine has already searched
     bool useClock = false;
     int minutes = 5;
     int increment = 0;

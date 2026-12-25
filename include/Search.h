@@ -16,6 +16,12 @@ extern int searchDepth;      // the depth its result comes from
 const int MAX_THREADS = 64;
 void setThreads(int count);
 
+// Memory for the table of positions already searched. A new size empties the table, and like
+// setThreads it can't change during a search
+const int DEFAULT_HASH_MB = 32;
+const int MAX_HASH_MB = 32768;
+void setHash(int megabytes);
+
 //--- History for avoidong 3 fold repetition draws
 const int MAX_HISTORY = 1024;
 extern uint64_t gameHistory[MAX_HISTORY];

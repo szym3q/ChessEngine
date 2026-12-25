@@ -148,6 +148,7 @@ void uciLoop() {
             std::cout << "id author You" << std::endl;
             std::cout << "option name MultiPV type spin default 1 min 1 max 256" << std::endl;
             std::cout << "option name Threads type spin default 1 min 1 max " << MAX_THREADS << std::endl;
+            std::cout << "option name Hash type spin default " << DEFAULT_HASH_MB << " min 1 max " << MAX_HASH_MB << std::endl;
             std::cout << "uciok" << std::endl;
         } 
         else if (command == "isready") {
@@ -161,6 +162,7 @@ void uciLoop() {
             ss >> value;
             if (name == "MultiPV") multiPV = std::clamp(value, 1, 256);
             if (name == "Threads") setThreads(value);
+            if (name == "Hash") setHash(value);
         }
         else if (command == "ucinewgame") {
             clearTT(); 

@@ -60,7 +60,7 @@ make -j
 ./ChessEngine - engine with UCI communication
 ```
 
-The engine uses one thread by default. In a UCI chess program, set the `Threads` option to let it search on more cores.
+The engine uses one thread by default. In a UCI chess program, set the `Threads` option to let it search on more cores, and `Hash` to give its table of searched positions more memory (in MB, 32 by default). Sizes are rounded down to a power of two.
 
 ## The Desktop Window
 
@@ -68,6 +68,7 @@ The first screen has everything you can choose:
 * **Computer:** five levels from Beginner to Full power, the same as in the browser.
 * **Clock:** no clock, a preset like 3 + 2 (minutes per player + seconds added per move), or your own times. Your clock starts after your first move. With a clock you can't take moves back.
 * **Thinking time** and **CPU threads:** how much the computer may use on Full power and on the analysis board. On Full power with a clock, it plans its time from the clock instead.
+* **Memory:** how much it may use to remember positions it has already searched. More helps when it thinks for long.
 * **Paste position:** analyses a position (FEN) from the clipboard.
 
 Level, thinking time and threads can also be changed during a game. Games end by checkmate, stalemate, repeating a position three times, the 50-move rule, too few pieces to checkmate, or time.

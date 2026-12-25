@@ -44,6 +44,8 @@ MAX_THREADS = max(1, (os.cpu_count() or 1) * 2 // 3)
 full_power_games = 0
 full_power_lock = threading.Lock()
 
+HASH_MB = 128  # memory each thinking engine uses to remember positions
+
 MAX_CLOCK_MS = 3 * 60 * 60 * 1000
 MAX_INCREMENT_MS = 60 * 1000
 
@@ -183,6 +185,7 @@ def search(engine, moves, level, clock, client, threads):
     commands = [
         f"setoption name MultiPV value {exact}",
         f"setoption name Threads value {threads}",
+        f"setoption name Hash value {HASH_MB}",
         position(moves),
         go,
     ]

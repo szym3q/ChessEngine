@@ -132,21 +132,25 @@ void Renderer::drawSetup(sf::RenderWindow& window, const Settings& s, const std:
         hint("Minutes for each player + seconds added after every move", X, 392);
     }
 
-    label("Thinking time", 455);
+    label("Thinking time", 440);
     const bool usesTime = level.fullPower && !s.useClock;
-    stepper(window, {X, 455, 240, H}, formatSeconds(s.moveTimeMs), Action::StepMoveTime, mouse);
+    stepper(window, {X, 440, 240, H}, formatSeconds(s.moveTimeMs), Action::StepMoveTime, mouse);
     hint(usesTime ? "for each move of the computer" : s.useClock && level.fullPower ? "for analysis only: in the game the clock decides"
-                                                                                  : "for analysis only: this level answers at once", X + 256, 480);
+                                                                                  : "for analysis only: this level answers at once", X + 256, 465);
 
-    label("CPU threads", 527);
-    stepper(window, {X, 527, 240, H}, std::to_string(s.threads) + " of " + std::to_string(s.maxThreads), Action::StepThreads, mouse);
-    hint(level.fullPower ? "more is stronger, but warmer and louder" : "for analysis only: this level needs just one", X + 256, 552);
+    label("CPU threads", 502);
+    stepper(window, {X, 502, 240, H}, std::to_string(s.threads) + " of " + std::to_string(s.maxThreads), Action::StepThreads, mouse);
+    hint(level.fullPower ? "more is stronger, but warmer and louder" : "for analysis only: this level needs just one", X + 256, 527);
 
-    button(window, {X, 622, 298, 70}, "Start game", {Action::StartGame}, mouse, Style::Main, true, 28);
-    button(window, {X + 308, 622, 221, 70}, "Analysis board", {Action::StartAnalysis}, mouse);
-    button(window, {X + 539, 622, 221, 70}, "Paste position", {Action::LoadPosition}, mouse);
-    if (message.empty()) hint("Paste position analyses a position (FEN) you copied from another program", X, 722);
-    else text(window, message, X, 722, 18, YELLOW);
+    label("Memory", 564);
+    stepper(window, {X, 564, 240, H}, s.memoryMb < 1024 ? std::to_string(s.memoryMb) + " MB" : std::to_string(s.memoryMb / 1024) + " GB", Action::StepMemory, mouse);
+    hint(level.fullPower ? "to remember positions: more helps when it thinks for long" : "for analysis only: this level needs very little", X + 256, 589);
+
+    button(window, {X, 640, 298, 70}, "Start game", {Action::StartGame}, mouse, Style::Main, true, 28);
+    button(window, {X + 308, 640, 221, 70}, "Analysis board", {Action::StartAnalysis}, mouse);
+    button(window, {X + 539, 640, 221, 70}, "Paste position", {Action::LoadPosition}, mouse);
+    if (message.empty()) hint("Paste position analyses a position (FEN) you copied from another program", X, 738);
+    else text(window, message, X, 738, 18, YELLOW);
 }
 
 // --- GAME SCREEN ---

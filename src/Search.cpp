@@ -16,7 +16,11 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 const int INFINITY_SCORE = 1000000;
 const int MATE_SCORE = 99999; // minus the number of moves by either side until mate, so sooner is better
@@ -77,8 +81,21 @@ struct TTEntry {
 // write to the same slot at once, the halves don't fit together and the slot counts as empty.
 class TranspositionTable {
 public:
+    TranspositionTable() { resize(DEFAULT_HASH_MB); }
+
+    // Uses at most this much memory: the number of slots is always a power of two, so finding one is fast
+    void resize(int megabytes) {
+        size_t wanted = MIN_SLOTS;
+        while (wanted * 2 * sizeof(Slot) <= static_cast<size_t>(megabytes) << 20) wanted *= 2;
+        if (slots && wanted == mask + 1) return;
+        slots.reset(); // first, so the old and the new table never need memory at the same time
+        while (!(slots = allocate(wanted)) && wanted > MIN_SLOTS) wanted /= 2; // not enough memory: take what there is
+        if (!slots) throw std::bad_alloc();
+        mask = wanted - 1;
+    }
+
     bool find(uint64_t hash, TTEntry& entry) const {
-        const Slot& slot = slots[hash % SIZE];
+        const Slot& slot = slots[hash & mask];
         const uint64_t data = slot.data.load(std::memory_order_relaxed);
         if ((slot.check.load(std::memory_order_relaxed) ^ data) != hash || data == 0) return false;
         entry.score = static_cast<int>(data & 0x1FFFFF) - SCORE_OFFSET;
@@ -93,14 +110,14 @@ public:
         const uint64_t data = static_cast<uint64_t>(entry.score + SCORE_OFFSET) | static_cast<uint64_t>(entry.depth) << 21 |
             static_cast<uint64_t>(entry.flag) << 29 | static_cast<uint64_t>(m.from) << 31 | static_cast<uint64_t>(m.to) << 37 |
             code(m.piece) << 43 | code(m.captured) << 47 | code(m.promotion) << 51;
-        Slot& slot = slots[hash % SIZE];
+        Slot& slot = slots[hash & mask];
         slot.check.store(hash ^ data, std::memory_order_relaxed);
         slot.data.store(data, std::memory_order_relaxed);
     }
     void clear() {
-        for (Slot& slot : slots) {
-            slot.check.store(0, std::memory_order_relaxed);
-            slot.data.store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i <= mask; i++) {
+            slots[i].check.store(0, std::memory_order_relaxed);
+            slots[i].data.store(0, std::memory_order_relaxed);
         }
     }
     int usedPerMille() const {
@@ -110,7 +127,7 @@ public:
     }
 
 private:
-    static constexpr int SIZE = 2097152; // 32 MB
+    static constexpr size_t MIN_SLOTS = 65536; // 1 MB
     static constexpr int SCORE_OFFSET = 1 << 20; // more than any score, so what's stored is never negative
     static constexpr char LETTERS[17] = ".PNBRQKpnbrqkce"; // everything a Move's letters can be
     static uint64_t code(char letter) {
@@ -125,7 +142,25 @@ private:
         std::atomic<uint64_t> check{0};
         std::atomic<uint64_t> data{0};
     };
-    Slot slots[SIZE];
+    struct Free { void operator()(Slot* memory) const { ::operator delete[](memory, PAGE); } };
+    using Slots = std::unique_ptr<Slot[], Free>;
+
+    // Every lookup lands somewhere else, so with the usual 4 KB pages the processor keeps having to look up
+    // where the page is. Pages of 2 MB make that rare. The system may refuse them, then it's only slower.
+    static constexpr std::align_val_t PAGE{2 << 20};
+    static Slots allocate(size_t count) {
+        void* memory = ::operator new[](count * sizeof(Slot), PAGE, std::nothrow);
+        if (!memory) return nullptr;
+#ifdef __linux__
+        madvise(memory, count * sizeof(Slot), MADV_HUGEPAGE);
+#endif
+        Slot* first = static_cast<Slot*>(memory);
+        std::uninitialized_default_construct_n(first, count); // all empty
+        return Slots(first);
+    }
+
+    Slots slots;
+    size_t mask = 0; // number of slots - 1
 };
 static TranspositionTable tt;
 
@@ -232,6 +267,8 @@ void Worker::startSearch() {
     searchPly = gamePly;
     for (int i = 0; i < gamePly; i++) searchStack[i] = gameHistory[i];
 }
+
+void setHash(int megabytes) { tt.resize(std::clamp(megabytes, 1, MAX_HASH_MB)); }
 
 void clearTT() {
     tt.clear();

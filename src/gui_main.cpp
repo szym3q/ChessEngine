@@ -17,6 +17,7 @@
 
 // What the steppers go through
 const std::vector<int> MOVE_TIMES = {250, 500, 1000, 2500, 5000, 10000, 20000, 30000, 60000};
+const std::vector<int> MEMORY_SIZES = {32, 64, 128, 256, 512, 1024, 2048}; // MB
 const std::vector<int> MINUTES = {1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180};
 const std::vector<int> INCREMENTS = {0, 1, 2, 3, 5, 10, 15, 20, 30, 60};
 const int ANALYSIS_LINES = 4;
@@ -231,7 +232,10 @@ private:
         needsAnalysis = false;
         searchedLevel = settings.level;
         const int exactMoves = analysis ? ANALYSIS_LINES : exactMovesFor(level);
-        result = std::async(std::launch::async, [position = state(), limits, exactMoves] { return think(position, limits, exactMoves); });
+        result = std::async(std::launch::async, [position = state(), limits, exactMoves, memory = settings.memoryMb] {
+            setHash(memory); // here, because a big table takes a moment and the window shouldn't freeze
+            return think(position, limits, exactMoves);
+        });
     }
 
     void showAnalysis(const std::vector<AnalyzedMove>& found) {
@@ -335,6 +339,7 @@ int main() {
             case Action::StepLevel: settings.level = std::clamp(settings.level + v, 0, LEVEL_COUNT - 1); break;
             case Action::StepMoveTime: settings.moveTimeMs = step(MOVE_TIMES, settings.moveTimeMs, v); session.settingsChanged(); break;
             case Action::StepThreads: settings.threads = std::clamp(settings.threads + v, 1, settings.maxThreads); session.settingsChanged(); break;
+            case Action::StepMemory: settings.memoryMb = step(MEMORY_SIZES, settings.memoryMb, v); break; // only on the first screen
             case Action::PickClock:
                 settings.useClock = v > 0;
                 if (v > 0) { settings.minutes = CLOCKS[v].minutes; settings.increment = CLOCKS[v].increment; }
