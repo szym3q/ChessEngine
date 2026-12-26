@@ -9,6 +9,7 @@ const Level LEVELS[LEVEL_COUNT] = {
     {"Beginner", "Looks one half-move ahead and often picks a weak one", {1, 1000, 0}, 400, false, "under 500 Elo"},
     {"Easy", "Looks one half-move ahead and sometimes picks a weak one", {1, 1000, 0}, 130, false, "under 500 Elo"},
     {"Medium", "Looks 3 half-moves ahead, with small slips", {3, 1000, 0}, 35, false, "~1300 Elo"},
+    {"Advanced", "Looks 5 half-moves ahead, with a small slip now and then", {5, 1000, 0}, 15, false, "~1800 Elo"},
     {"Hard", "Looks 7 half-moves ahead and plays its best move", {7, 1000, 0}, 0, false, "~2300 Elo"},
     {"Full power", "Looks as far ahead as the time and threads allow", {}, 0, true, ""},
 };

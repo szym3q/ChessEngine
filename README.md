@@ -65,7 +65,7 @@ The engine uses one thread by default. In a UCI chess program, set the `Threads`
 ## The Desktop Window
 
 The first screen has everything you can choose:
-* **Computer:** five levels from Beginner to Full power, the same as in the browser. Next to it stands roughly how strong it plays with your settings, on the scale of Stockfish limited to a rating. Against people that can be quite different.
+* **Computer:** six levels from Beginner to Full power, the same as in the browser. Next to it stands roughly how strong it plays with your settings, on the scale of Stockfish limited to a rating. Against people that can be quite different.
 * **Clock:** no clock, a preset like 3 + 2 (minutes per player + seconds added per move), or your own times. Your clock starts after your first move. With a clock you can't take moves back.
 * **Thinking time** and **CPU threads:** how much the computer may use on Full power and on the analysis board. On Full power with a clock, it plans its time from the clock instead.
 * **Memory:** how much it may use to remember positions it has already searched. More helps when it thinks for long.

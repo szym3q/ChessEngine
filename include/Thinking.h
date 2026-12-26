@@ -27,7 +27,7 @@ struct Level {
     bool fullPower; // uses the thinking time and threads the player allows, instead of the limits here
     const char* strength; // roughly, measured against Stockfish limited to a rating (Full power: see fullPowerElo)
 };
-const int LEVEL_COUNT = 5;
+const int LEVEL_COUNT = 6;
 extern const Level LEVELS[LEVEL_COUNT];
 
 // Roughly how strong Full power is on Stockfish's scale, thinking this long per move

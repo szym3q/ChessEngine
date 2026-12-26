@@ -133,7 +133,7 @@ void Renderer::drawSetup(sf::RenderWindow& window, const Settings& s, const std:
     label("Computer", 205);
     std::vector<std::string> names;
     for (const auto& l : LEVELS) names.push_back(l.name);
-    choices(names, 205, 144, Action::PickLevel, s.level);
+    choices(names, 205, 118.5f, Action::PickLevel, s.level);
     hint(level.description, X, 272);
     text(window, strengthText(s, false), X + 760, 272, 18, YELLOW, Align::Right);
 
